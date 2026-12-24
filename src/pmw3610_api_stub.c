@@ -60,3 +60,45 @@ int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi) {
     ARG_UNUSED(cpi);
     return -ENODEV;
 }
+
+int pmw3610_set_run_downshift_ms(const struct device *dev, uint32_t value) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value);
+    return -ENODEV;
+}
+
+int pmw3610_set_rest1_downshift_ms(const struct device *dev, uint32_t value) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value);
+    return -ENODEV;
+}
+
+int pmw3610_set_rest2_downshift_ms(const struct device *dev, uint32_t value) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value);
+    return -ENODEV;
+}
+
+int pmw3610_set_rest1_sample_ms(const struct device *dev, uint32_t value) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value);
+    return -ENODEV;
+}
+
+int pmw3610_set_rest2_sample_ms(const struct device *dev, uint32_t value) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value);
+    return -ENODEV;
+}
+
+int pmw3610_set_rest3_sample_ms(const struct device *dev, uint32_t value) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value);
+    return -ENODEV;
+}
+
+int pmw3610_set_report_interval_min(const struct device *dev, uint32_t value_ms) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(value_ms);
+    return -ENODEV;
+}

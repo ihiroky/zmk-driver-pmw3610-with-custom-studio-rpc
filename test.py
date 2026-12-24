@@ -134,7 +134,7 @@ class WestCommandsTests(unittest.TestCase):
                         "DT_COMPAT_HAS_OKAY_cormoran_pmw3610",
                     ],
                 ),
-                # Each sensor has its own CPI setting and key buffer.
+                # Each sensor has its own settings and key buffers.
                 "pmw3610_settings_rpc_dual": ConfigAndDeviceTree(
                     config=[
                         "CONFIG_PMW3610=y",
@@ -151,6 +151,14 @@ class WestCommandsTests(unittest.TestCase):
                         "pmw3610_cpi_1",
                         "cpi_key_0",
                         "cpi_key_1",
+                        "pmw3610_report_interval_min_ms_0",
+                        "pmw3610_report_interval_min_ms_1",
+                        "pmw3610_run_downshift_ms_0",
+                        "pmw3610_rest1_downshift_ms_0",
+                        "pmw3610_rest2_downshift_ms_0",
+                        "pmw3610_rest1_sample_ms_0",
+                        "pmw3610_rest2_sample_ms_0",
+                        "pmw3610_rest3_sample_ms_0",
                         NotFound("pmw3610_cpi_2"),
                         NotFound("pmw3610_setting_0_force_awake"),
                     ],

@@ -4,7 +4,7 @@
 [![Test](https://github.com/cormoran/zmk-module-template/actions/workflows/zmk-module.yml/badge.svg?branch=main)](https://github.com/cormoran/zmk-module-template/actions/workflows/zmk-module.yml) [![Devcontainer](https://github.com/cormoran/zmk-module-template/actions/workflows/devcontainer.yml/badge.svg?branch=main)](https://github.com/cormoran/zmk-module-template/actions/workflows/devcontainer.yml)
 
 ROKIBO's fork of the PMW3610 optical sensor driver for ZMK. A dedicated
-sensor workqueue serializes motion reads, CPI writes, and read-only
+sensor workqueue serializes motion reads, setting writes, and read-only
 diagnostics. The system workqueue remains available for key scanning.
 
 Use the `cormoran,pmw3610` devicetree compatible with this module. Replace
@@ -67,7 +67,7 @@ For more info on modules, you can read through through the [Zephyr modules page]
    CONFIG_ZMK_STUDIO=y
    CONFIG_ZMK_PMW3610_STUDIO_RPC=y
 
-   # Optionally enable Studio CPI changes (requires zmk-feature-custom-settings;
+   # Optionally enable runtime settings (requires zmk-feature-custom-settings;
    # see its README for adding it to west.yml)
    CONFIG_ZMK_CUSTOM_SETTINGS=y
    CONFIG_ZMK_CUSTOM_SETTINGS_STUDIO_RPC=y
@@ -84,13 +84,26 @@ For more info on modules, you can read through through the [Zephyr modules page]
    - `src/settings/pmw3610_settings.c` — runtime settings integration
    - `web/src/App.tsx` — web UI
 
-### CPI and fixed sensor settings
+### Runtime sensor settings
 
-Enable `CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS` to change CPI in Studio. Each
-sensor keeps its existing `cormoran__pmw3610/cpi@<settings-id>` key. Set its
-initial CPI with the `cpi` devicetree property (600 by default), and use
-Kconfig and devicetree for axis orientation, report interval, sleep timings,
-and the other sensor options.
+Enable `CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS` to change these settings in
+Studio. Each sensor has its own `cormoran__pmw3610/<name>@<settings-id>` keys:
+
+| Name | Range | Default |
+| --- | --- | --- |
+| `cpi` | 200 – 3200 | `cpi` devicetree property (600) |
+| `report_interval_min_ms` | 0 – 1000 | `CONFIG_PMW3610_REPORT_INTERVAL_MIN` |
+| `run_downshift_ms` | 32 – 8160 | `CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS` |
+| `rest1_downshift_ms` | 16 – 4080 × default `rest1_sample_ms` | `CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS` |
+| `rest2_downshift_ms` | 128 – 32640 × default `rest2_sample_ms` | `CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS` |
+| `rest1_sample_ms` | 10 – 2550 | `CONFIG_PMW3610_REST1_SAMPLE_TIME_MS` |
+| `rest2_sample_ms` | 10 – 2550 | `CONFIG_PMW3610_REST2_SAMPLE_TIME_MS` |
+| `rest3_sample_ms` | 10 – 2550 | `CONFIG_PMW3610_REST3_SAMPLE_TIME_MS` |
+
+The sensor's real `rest1`/`rest2` downshift limits follow the current sample
+time. A value outside them is clamped, and `GetInfo` reports the value in use.
+
+Use Kconfig and devicetree for axis orientation and the other sensor options.
 
 Sensor I/O runs on its own workqueue. If you use immediate logging
 (`CONFIG_LOG_MODE_IMMEDIATE`) or synchronous input mode, increase
@@ -100,7 +113,7 @@ Sensor I/O runs on its own workqueue. If you use immediate logging
 
 **Multiple PMW3610 devices in one firmware image** (e.g. two sensors on the
 same half) already work with no extra configuration: each devicetree
-instance gets its own CPI setting and its own
+instance gets its own settings and its own
 entry in `GetInfo`'s `devices` list (`device_index`/`settings_id`).
 
 **Reaching a sensor on a split keyboard's *peripheral* half** additionally
@@ -160,7 +173,7 @@ working Bluetooth stack.
 ### Web UI
 
 The inherited web UI documents the upstream module in [web/README.md](./web/README.md).
-Use its sensor information, diagnostic readings, and CPI controls with this
+Use its sensor information, diagnostic readings, and settings controls with this
 fork. Frame Viewer requests return an error.
 
 ### Publishing Web UI

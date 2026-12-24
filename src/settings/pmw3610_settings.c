@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Keep the existing cpi@<id> key so Studio and stored CPI stay compatible. */
+/* Keep the existing <field>@<id> keys so Studio and stored values stay compatible. */
 #include <stdio.h>
 #include <string.h>
 
@@ -26,26 +26,79 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define PMW3610_SETTINGS_SUBSYSTEM_ID "cormoran__pmw3610"
 
-#define PMW3610_CPI_KEY_SIZE (sizeof("cpi@") + PMW3610_SETTINGS_ID_MAX_LEN)
+/* Sized for the longest field name. */
+#define PMW3610_KEY_SIZE (sizeof("report_interval_min_ms@") + PMW3610_SETTINGS_ID_MAX_LEN)
 
-#define PMW3610_DEFINE_CPI_SETTING(n)                                                              \
-    static char cpi_key_##n[PMW3610_CPI_KEY_SIZE];                                                 \
+/* The driver's Kconfig symbols do not exist without CONFIG_PMW3610, but this
+ * file can still be built. Fall back to the Kconfig defaults. */
+#if !IS_ENABLED(CONFIG_PMW3610)
+#define CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS 128
+#define CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS 5000
+#define CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS 17000
+#define CONFIG_PMW3610_REST1_SAMPLE_TIME_MS 40
+#define CONFIG_PMW3610_REST2_SAMPLE_TIME_MS 100
+#define CONFIG_PMW3610_REST3_SAMPLE_TIME_MS 500
+#define CONFIG_PMW3610_REPORT_INTERVAL_MIN 0
+#endif
+
+/* The rest1/rest2 downshift ranges use the default sample time. The driver
+ * clamps the value if the current sample time allows less. */
+#define PMW3610_REST1_DOWNSHIFT_UNIT (16 * CONFIG_PMW3610_REST1_SAMPLE_TIME_MS)
+#define PMW3610_REST2_DOWNSHIFT_UNIT (128 * CONFIG_PMW3610_REST2_SAMPLE_TIME_MS)
+
+/* Defines pmw3610_<field>_<n>, whose key buffer is filled at boot. */
+#define PMW3610_DEFINE_SETTING(n, field, default_value, min, max)                                  \
+    static char field##_key_##n[PMW3610_KEY_SIZE];                                                 \
     ZMK_CUSTOM_SETTING_DEFINE(                                                                     \
-        pmw3610_cpi_##n, PMW3610_SETTINGS_SUBSYSTEM_ID, cpi_key_##n,                               \
-        ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32,                                                       \
-        ZMK_CUSTOM_SETTING_VALUE_INT32(DT_INST_PROP_OR(n, cpi, 600)),                              \
+        pmw3610_##field##_##n, PMW3610_SETTINGS_SUBSYSTEM_ID, field##_key_##n,                     \
+        ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, ZMK_CUSTOM_SETTING_VALUE_INT32(default_value),        \
         ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC, ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,     \
-        ZMK_CUSTOM_SETTING_PERMISSION_SECURE, ZMK_CUSTOM_SETTING_RANGE_INT32(200, 3200));          \
-    static int init_cpi_key_##n(void) {                                                            \
+        ZMK_CUSTOM_SETTING_PERMISSION_SECURE, ZMK_CUSTOM_SETTING_RANGE_INT32(min, max));
+
+#define PMW3610_INIT_KEY(n, field) snprintf(field##_key_##n, PMW3610_KEY_SIZE, #field "@%s", id)
+
+#define PMW3610_DEFINE_SETTINGS(n)                                                                 \
+    PMW3610_DEFINE_SETTING(n, cpi, DT_INST_PROP_OR(n, cpi, 600), 200, 3200)                        \
+    PMW3610_DEFINE_SETTING(n, run_downshift_ms, CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS, 32, 8160)    \
+    PMW3610_DEFINE_SETTING(n, rest1_downshift_ms, CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,          \
+                           PMW3610_REST1_DOWNSHIFT_UNIT, 255 * PMW3610_REST1_DOWNSHIFT_UNIT)       \
+    PMW3610_DEFINE_SETTING(n, rest2_downshift_ms, CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,          \
+                           PMW3610_REST2_DOWNSHIFT_UNIT, 255 * PMW3610_REST2_DOWNSHIFT_UNIT)       \
+    PMW3610_DEFINE_SETTING(n, rest1_sample_ms, CONFIG_PMW3610_REST1_SAMPLE_TIME_MS, 10, 2550)      \
+    PMW3610_DEFINE_SETTING(n, rest2_sample_ms, CONFIG_PMW3610_REST2_SAMPLE_TIME_MS, 10, 2550)      \
+    PMW3610_DEFINE_SETTING(n, rest3_sample_ms, CONFIG_PMW3610_REST3_SAMPLE_TIME_MS, 10, 2550)      \
+    PMW3610_DEFINE_SETTING(n, report_interval_min_ms, CONFIG_PMW3610_REPORT_INTERVAL_MIN, 0, 1000) \
+    static int init_setting_keys_##n(void) {                                                       \
         char id[PMW3610_SETTINGS_ID_BUF_SIZE];                                                     \
         pmw3610_settings_id_resolve(DT_INST_PROP_OR(n, settings_id, NULL),                         \
                                     DT_NODE_PATH(DT_DRV_INST(n)), id);                             \
-        snprintf(cpi_key_##n, sizeof(cpi_key_##n), "cpi@%s", id);                                  \
+        PMW3610_INIT_KEY(n, cpi);                                                                  \
+        PMW3610_INIT_KEY(n, run_downshift_ms);                                                     \
+        PMW3610_INIT_KEY(n, rest1_downshift_ms);                                                   \
+        PMW3610_INIT_KEY(n, rest2_downshift_ms);                                                   \
+        PMW3610_INIT_KEY(n, rest1_sample_ms);                                                      \
+        PMW3610_INIT_KEY(n, rest2_sample_ms);                                                      \
+        PMW3610_INIT_KEY(n, rest3_sample_ms);                                                      \
+        PMW3610_INIT_KEY(n, report_interval_min_ms);                                               \
         return 0;                                                                                  \
     }                                                                                              \
-    SYS_INIT(init_cpi_key_##n, POST_KERNEL, 0);
+    SYS_INIT(init_setting_keys_##n, POST_KERNEL, 0);
 
-DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE_CPI_SETTING)
+DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE_SETTINGS)
+
+static const struct {
+    const char *field;
+    int (*set)(const struct device *dev, uint32_t value);
+} pmw3610_setters[] = {
+    {"cpi", pmw3610_set_cpi_runtime},
+    {"run_downshift_ms", pmw3610_set_run_downshift_ms},
+    {"rest1_downshift_ms", pmw3610_set_rest1_downshift_ms},
+    {"rest2_downshift_ms", pmw3610_set_rest2_downshift_ms},
+    {"rest1_sample_ms", pmw3610_set_rest1_sample_ms},
+    {"rest2_sample_ms", pmw3610_set_rest2_sample_ms},
+    {"rest3_sample_ms", pmw3610_set_rest3_sample_ms},
+    {"report_interval_min_ms", pmw3610_set_report_interval_min},
+};
 
 static void pmw3610_settings_apply_to_device(const struct device *dev, const char *changed_key) {
     char id[PMW3610_SETTINGS_ID_BUF_SIZE];
@@ -53,18 +106,20 @@ static void pmw3610_settings_apply_to_device(const struct device *dev, const cha
         return;
     }
 
-    char key[PMW3610_CPI_KEY_SIZE];
-    snprintf(key, sizeof(key), "cpi@%s", id);
-    if (changed_key && strcmp(key, changed_key) != 0) {
-        return;
-    }
+    for (size_t i = 0; i < ARRAY_SIZE(pmw3610_setters); i++) {
+        char key[PMW3610_KEY_SIZE];
+        snprintf(key, sizeof(key), "%s@%s", pmw3610_setters[i].field, id);
+        if (changed_key && strcmp(key, changed_key) != 0) {
+            continue;
+        }
 
-    struct zmk_custom_setting_value value;
-    if (zmk_custom_setting_read_by_key(PMW3610_SETTINGS_SUBSYSTEM_ID, key, &value) == 0 &&
-        value.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32) {
-        int ret = pmw3610_set_cpi_runtime(dev, value.int32_value);
-        if (ret < 0) {
-            LOG_ERR("Failed to apply %s: %d", key, ret);
+        struct zmk_custom_setting_value value;
+        if (zmk_custom_setting_read_by_key(PMW3610_SETTINGS_SUBSYSTEM_ID, key, &value) == 0 &&
+            value.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32) {
+            int ret = pmw3610_setters[i].set(dev, value.int32_value);
+            if (ret < 0) {
+                LOG_ERR("Failed to apply %s: %d", key, ret);
+            }
         }
     }
 }

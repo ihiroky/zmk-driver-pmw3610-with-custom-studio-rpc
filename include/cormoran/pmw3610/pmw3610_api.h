@@ -126,6 +126,22 @@ int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_
  */
 int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi);
 
+/*
+ * Runtime setters for the power-saving timings and the report interval, all in
+ * milliseconds. They follow the same rules as pmw3610_set_cpi_runtime().
+ *
+ * The valid rest1/rest2 downshift range depends on the matching sample time.
+ * Out-of-range downshift values are clamped when written to the sensor;
+ * pmw3610_get_runtime_config() reports the values in effect.
+ */
+int pmw3610_set_run_downshift_ms(const struct device *dev, uint32_t value);
+int pmw3610_set_rest1_downshift_ms(const struct device *dev, uint32_t value);
+int pmw3610_set_rest2_downshift_ms(const struct device *dev, uint32_t value);
+int pmw3610_set_rest1_sample_ms(const struct device *dev, uint32_t value);
+int pmw3610_set_rest2_sample_ms(const struct device *dev, uint32_t value);
+int pmw3610_set_rest3_sample_ms(const struct device *dev, uint32_t value);
+int pmw3610_set_report_interval_min(const struct device *dev, uint32_t value_ms);
+
 #ifdef __cplusplus
 }
 #endif

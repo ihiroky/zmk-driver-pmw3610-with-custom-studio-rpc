@@ -236,8 +236,12 @@ static int pmw3610_set_sample_time(const struct device *dev, uint8_t reg_addr,
  * hard coded to be 4 ms (configured in pmw3610_async_init_configure). The
  * unit of rest1/rest2 downshift depends on the *current* rest1/rest2 sample
  * time respectively, so the caller passes the currently configured sample
- * time in `sample_time_ms` (unused for PMW3610_REG_RUN_DOWNSHIFT). */
-static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr, uint32_t time,
+ * time in `sample_time_ms` (unused for PMW3610_REG_RUN_DOWNSHIFT).
+ *
+ * `time_ms` is clamped to what the register can hold for that sample time, and
+ * updated to the clamped value. The two are separate settings, so a valid
+ * sample time change must not leave the sensor unable to initialize. */
+static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr, uint32_t *time_ms,
                                       uint32_t sample_time_ms) {
     uint32_t maxtime;
     uint32_t mintime;
@@ -275,9 +279,11 @@ static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr
         return -ENOTSUP;
     }
 
-    if ((time > maxtime) || (time < mintime)) {
-        LOG_WRN("Downshift time %u out of range (%u - %u)", time, mintime, maxtime);
-        return -EINVAL;
+    uint32_t time = CLAMP(*time_ms, mintime, maxtime);
+    if (time != *time_ms) {
+        LOG_WRN("Downshift time %u out of range (%u - %u), using %u", *time_ms, mintime, maxtime,
+                time);
+        *time_ms = time;
     }
 
     __ASSERT_NO_MSG((mintime > 0) && (maxtime / mintime <= UINT8_MAX));
@@ -293,6 +299,46 @@ static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr
     }
 
     return err;
+}
+
+/* Write all timings. Called on the sensor queue with I/O claimed. */
+static int pmw3610_write_timings(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+    uint32_t timing[PIXART_TIMING_COUNT];
+    for (size_t i = 0; i < PIXART_TIMING_COUNT; i++) {
+        timing[i] = atomic_get(&data->requested_timing[i]);
+    }
+
+    int err = pmw3610_set_sample_time(dev, PMW3610_REG_REST1_RATE, timing[PIXART_REST1_SAMPLE]);
+    if (!err) {
+        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST2_RATE, timing[PIXART_REST2_SAMPLE]);
+    }
+    if (!err) {
+        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST3_RATE, timing[PIXART_REST3_SAMPLE]);
+    }
+    /* Downshift register units depend on the sample times. */
+    if (!err) {
+        err = pmw3610_set_downshift_time(dev, PMW3610_REG_RUN_DOWNSHIFT,
+                                         &timing[PIXART_RUN_DOWNSHIFT], 0);
+    }
+    if (!err) {
+        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST1_DOWNSHIFT,
+                                         &timing[PIXART_REST1_DOWNSHIFT],
+                                         timing[PIXART_REST1_SAMPLE]);
+    }
+    if (!err) {
+        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST2_DOWNSHIFT,
+                                         &timing[PIXART_REST2_DOWNSHIFT],
+                                         timing[PIXART_REST2_SAMPLE]);
+    }
+    if (err) {
+        return err;
+    }
+
+    for (size_t i = 0; i < PIXART_TIMING_COUNT; i++) {
+        atomic_set(&data->applied_timing[i], timing[i]);
+    }
+    return 0;
 }
 
 static int pmw3610_set_performance(const struct device *dev, bool force_awake, bool enabled) {
@@ -398,35 +444,7 @@ static int pmw3610_async_init_configure(const struct device *dev) {
     }
 
     if (!err) {
-        err = pmw3610_set_downshift_time(dev, PMW3610_REG_RUN_DOWNSHIFT,
-                                         CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS, 0);
-    }
-
-    if (!err) {
-        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST1_DOWNSHIFT,
-                                         CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,
-                                         CONFIG_PMW3610_REST1_SAMPLE_TIME_MS);
-    }
-
-    if (!err) {
-        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST2_DOWNSHIFT,
-                                         CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,
-                                         CONFIG_PMW3610_REST2_SAMPLE_TIME_MS);
-    }
-
-    if (!err) {
-        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST1_RATE,
-                                      CONFIG_PMW3610_REST1_SAMPLE_TIME_MS);
-    }
-
-    if (!err) {
-        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST2_RATE,
-                                      CONFIG_PMW3610_REST2_SAMPLE_TIME_MS);
-    }
-
-    if (!err) {
-        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST3_RATE,
-                                      CONFIG_PMW3610_REST3_SAMPLE_TIME_MS);
+        err = pmw3610_write_timings(dev);
     }
 
     if (err) {
@@ -489,7 +507,7 @@ static int pmw3610_report_data(const struct device *dev) {
     const struct pixart_config *config = dev->config;
     uint8_t buf[PMW3610_BURST_SIZE];
 
-    uint32_t report_interval_min_ms = CONFIG_PMW3610_REPORT_INTERVAL_MIN;
+    uint32_t report_interval_min_ms = atomic_get(&data->report_interval_min_ms);
     int64_t now = k_uptime_get();
 
     if (!config->disable_burst_read) {
@@ -670,6 +688,7 @@ static void pmw3610_activity_work(struct k_work *work) {
 }
 
 static void pmw3610_cpi_work(struct k_work *work);
+static void pmw3610_timing_work(struct k_work *work);
 
 static int pmw3610_init(const struct device *dev) {
     struct pixart_data *data = dev->data;
@@ -691,6 +710,19 @@ static int pmw3610_init(const struct device *dev) {
 
     atomic_set(&data->requested_cpi, config->cpi);
     atomic_set(&data->applied_cpi, config->cpi);
+    static const uint32_t default_timing[PIXART_TIMING_COUNT] = {
+        [PIXART_RUN_DOWNSHIFT] = CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS,
+        [PIXART_REST1_DOWNSHIFT] = CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,
+        [PIXART_REST2_DOWNSHIFT] = CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,
+        [PIXART_REST1_SAMPLE] = CONFIG_PMW3610_REST1_SAMPLE_TIME_MS,
+        [PIXART_REST2_SAMPLE] = CONFIG_PMW3610_REST2_SAMPLE_TIME_MS,
+        [PIXART_REST3_SAMPLE] = CONFIG_PMW3610_REST3_SAMPLE_TIME_MS,
+    };
+    for (size_t i = 0; i < PIXART_TIMING_COUNT; i++) {
+        atomic_set(&data->requested_timing[i], default_timing[i]);
+        atomic_set(&data->applied_timing[i], default_timing[i]);
+    }
+    atomic_set(&data->report_interval_min_ms, CONFIG_PMW3610_REPORT_INTERVAL_MIN);
     atomic_set(&data->io_state, SENSOR_SUSPENDED);
     atomic_set(&data->active, true);
 
@@ -698,6 +730,7 @@ static int pmw3610_init(const struct device *dev) {
     k_work_init(&data->trigger_work, pmw3610_work_callback);
     k_work_init(&data->activity_work, pmw3610_activity_work);
     k_work_init(&data->cpi_work, pmw3610_cpi_work);
+    k_work_init(&data->timing_work, pmw3610_timing_work);
 
     // Setup delayable and non-blocking init jobs, including following steps:
     // 1. power reset
@@ -942,15 +975,22 @@ int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_
         .invert_y = IS_ENABLED(CONFIG_PMW3610_INVERT_Y),
         .force_awake = config->force_awake,
         .smart_algorithm = IS_ENABLED(CONFIG_PMW3610_SMART_ALGORITHM),
-        .run_downshift_ms = CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS,
-        .rest1_downshift_ms = CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,
-        .rest2_downshift_ms = CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,
-        .rest1_sample_ms = CONFIG_PMW3610_REST1_SAMPLE_TIME_MS,
-        .rest2_sample_ms = CONFIG_PMW3610_REST2_SAMPLE_TIME_MS,
-        .rest3_sample_ms = CONFIG_PMW3610_REST3_SAMPLE_TIME_MS,
-        .report_interval_min_ms = CONFIG_PMW3610_REPORT_INTERVAL_MIN,
+        .run_downshift_ms = atomic_get(&data->applied_timing[PIXART_RUN_DOWNSHIFT]),
+        .rest1_downshift_ms = atomic_get(&data->applied_timing[PIXART_REST1_DOWNSHIFT]),
+        .rest2_downshift_ms = atomic_get(&data->applied_timing[PIXART_REST2_DOWNSHIFT]),
+        .rest1_sample_ms = atomic_get(&data->applied_timing[PIXART_REST1_SAMPLE]),
+        .rest2_sample_ms = atomic_get(&data->applied_timing[PIXART_REST2_SAMPLE]),
+        .rest3_sample_ms = atomic_get(&data->applied_timing[PIXART_REST3_SAMPLE]),
+        .report_interval_min_ms = atomic_get(&data->report_interval_min_ms),
     };
     return 0;
+}
+
+/* Re-initialize after a failed write; init applies the latest settings. */
+static void pmw3610_reinit_after_error(struct pixart_data *data) {
+    pmw3610_set_interrupt(data->dev, false);
+    atomic_clear(&data->ready);
+    pmw3610_restart_init(data);
 }
 
 static void pmw3610_cpi_work(struct k_work *work) {
@@ -966,9 +1006,7 @@ static void pmw3610_cpi_work(struct k_work *work) {
     int ret = pmw3610_write_cpi(dev, cpi);
     if (ret) {
         LOG_ERR("Failed to set CPI to %u: %d, reinitializing", cpi, ret);
-        pmw3610_set_interrupt(dev, false);
-        atomic_clear(&data->ready);
-        pmw3610_restart_init(data);
+        pmw3610_reinit_after_error(data);
         return;
     }
     atomic_set(&data->applied_cpi, cpi);
@@ -988,4 +1026,75 @@ int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi) {
     atomic_set(&data->requested_cpi, cpi);
     int ret = k_work_submit_to_queue(&sensor_queue, &data->cpi_work);
     return ret < 0 ? ret : 0;
+}
+
+static void pmw3610_timing_work(struct k_work *work) {
+    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, timing_work);
+
+    /* Init or resume will apply the latest request if the device is offline. */
+    if (!atomic_get(&data->ready) || !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        return;
+    }
+    int ret = pmw3610_write_timings(data->dev);
+    if (ret) {
+        LOG_ERR("Failed to set timings: %d, reinitializing", ret);
+        pmw3610_reinit_after_error(data);
+        return;
+    }
+    atomic_set(&data->io_state, SENSOR_IDLE);
+}
+
+static int pmw3610_request_timing(const struct device *dev, enum pixart_timing timing,
+                                  uint32_t value, uint32_t min, uint32_t max) {
+    if (!dev || !device_is_ready(dev)) {
+        return -ENODEV;
+    }
+    if (value < min || value > max) {
+        return -EINVAL;
+    }
+
+    struct pixart_data *data = dev->data;
+    if (atomic_set(&data->requested_timing[timing], value) == value) {
+        return 0;
+    }
+    int ret = k_work_submit_to_queue(&sensor_queue, &data->timing_work);
+    return ret < 0 ? ret : 0;
+}
+
+int pmw3610_set_run_downshift_ms(const struct device *dev, uint32_t value) {
+    return pmw3610_request_timing(dev, PIXART_RUN_DOWNSHIFT, value, 32, 8160);
+}
+
+/* The rest1/rest2 downshift limits depend on the sample time in effect when the
+ * value is written, so the sensor worker clamps them. */
+int pmw3610_set_rest1_downshift_ms(const struct device *dev, uint32_t value) {
+    return pmw3610_request_timing(dev, PIXART_REST1_DOWNSHIFT, value, 0, INT32_MAX);
+}
+
+int pmw3610_set_rest2_downshift_ms(const struct device *dev, uint32_t value) {
+    return pmw3610_request_timing(dev, PIXART_REST2_DOWNSHIFT, value, 0, INT32_MAX);
+}
+
+int pmw3610_set_rest1_sample_ms(const struct device *dev, uint32_t value) {
+    return pmw3610_request_timing(dev, PIXART_REST1_SAMPLE, value, 10, 2550);
+}
+
+int pmw3610_set_rest2_sample_ms(const struct device *dev, uint32_t value) {
+    return pmw3610_request_timing(dev, PIXART_REST2_SAMPLE, value, 10, 2550);
+}
+
+int pmw3610_set_rest3_sample_ms(const struct device *dev, uint32_t value) {
+    return pmw3610_request_timing(dev, PIXART_REST3_SAMPLE, value, 10, 2550);
+}
+
+int pmw3610_set_report_interval_min(const struct device *dev, uint32_t value_ms) {
+    if (!dev || !device_is_ready(dev)) {
+        return -ENODEV;
+    }
+    if (value_ms > 1000) {
+        return -EINVAL;
+    }
+    struct pixart_data *data = dev->data;
+    atomic_set(&data->report_interval_min_ms, value_ms);
+    return 0;
 }
