@@ -92,6 +92,10 @@ initial CPI with the `cpi` devicetree property (600 by default), and use
 Kconfig and devicetree for axis orientation, report interval, sleep timings,
 and the other sensor options.
 
+Sensor I/O runs on its own workqueue. If you use immediate logging
+(`CONFIG_LOG_MODE_IMMEDIATE`) or synchronous input mode, increase
+`CONFIG_PMW3610_WORKQUEUE_STACK_SIZE` (1536 bytes by default).
+
 ### Split keyboards / multiple sensors (`source`, `CONFIG_ZMK_PMW3610_SPLIT_RPC_RELAY`)
 
 **Multiple PMW3610 devices in one firmware image** (e.g. two sensors on the

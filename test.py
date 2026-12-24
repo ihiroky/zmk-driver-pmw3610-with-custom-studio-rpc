@@ -80,6 +80,7 @@ class WestCommandsTests(unittest.TestCase):
                 "pmw3610_plain": ConfigAndDeviceTree(
                     config=[
                         "CONFIG_PMW3610=y",
+                        "CONFIG_PMW3610_WORKQUEUE_STACK_SIZE=1536",
                         "CONFIG_INPUT=y",
                         "CONFIG_ZMK_POINTING=y",
                         "# CONFIG_ZMK_STUDIO is not set",

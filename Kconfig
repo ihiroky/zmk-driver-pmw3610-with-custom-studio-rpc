@@ -19,6 +19,14 @@ config INPUT_PMW3610_INIT_PRIORITY
     int "PMW3610 initialization priority"
     default INPUT_INIT_PRIORITY
 
+config PMW3610_WORKQUEUE_STACK_SIZE
+    int "PMW3610 sensor workqueue stack size"
+    default 1536
+    help
+      Stack size in bytes of the dedicated workqueue that runs all sensor
+      I/O. One queue is shared by every PMW3610 device. Increase this when
+      using immediate logging or synchronous input mode.
+
 config PMW3610_SWAP_XY
   bool "Swap the X/Y axis of PMW3610 sensor"
 

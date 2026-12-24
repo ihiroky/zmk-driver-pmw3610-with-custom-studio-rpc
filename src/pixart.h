@@ -27,6 +27,7 @@ struct pixart_data {
     struct gpio_callback irq_gpio_cb; // motion pin irq callback
     struct k_work trigger_work;
     struct k_work activity_work;
+    struct k_work cpi_work;
     atomic_t active;
 
     /* Only the sensor worker can claim SPI. PM can suspend an idle sensor
@@ -34,7 +35,7 @@ struct pixart_data {
     atomic_t io_state;
     atomic_t ready;
     atomic_t applied_cpi;
-    uint32_t requested_cpi; /* Sensor worker only after device init. */
+    atomic_t requested_cpi; /* Latest request; the sensor worker applies it. */
 
     struct k_work_delayable init_work; // the work structure for delayable init steps
     int async_init_step;

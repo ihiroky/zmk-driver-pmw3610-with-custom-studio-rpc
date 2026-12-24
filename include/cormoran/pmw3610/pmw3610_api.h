@@ -114,10 +114,15 @@ struct pmw3610_runtime_config {
  */
 int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_config *out);
 
-/** @brief Apply CPI on the sensor queue, or retain it for the next init.
+/** @brief Request a CPI change without waiting for sensor I/O.
  *
- * Runtime calls from the system workqueue or an ISR return -EWOULDBLOCK.
- * For a ready device the caller receives the result of the SPI write.
+ * Safe to call from any context, including the system workqueue. The sensor
+ * queue applies the latest requested value, or the next init does if the
+ * sensor is not ready yet.
+ *
+ * @return 0 if the request was accepted, -ENODEV if the device is missing or
+ *   failed to initialize, -EINVAL if cpi is out of range. An SPI failure is
+ *   not returned: it is logged and the sensor is reinitialized.
  */
 int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi);
 

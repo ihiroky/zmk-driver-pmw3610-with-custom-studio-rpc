@@ -23,7 +23,7 @@ LOG_MODULE_REGISTER(pmw3610, CONFIG_PMW3610_LOG_LEVEL);
 
 /* This worker owns the sensor's SPI sequences and motion accumulators. */
 static struct k_work_q sensor_queue;
-K_THREAD_STACK_DEFINE(sensor_stack, 1536);
+K_THREAD_STACK_DEFINE(sensor_stack, CONFIG_PMW3610_WORKQUEUE_STACK_SIZE);
 
 enum sensor_io_state {
     SENSOR_IDLE,
@@ -390,9 +390,10 @@ static int pmw3610_async_init_configure(const struct device *dev) {
     }
 
     if (!err) {
-        err = pmw3610_write_cpi(dev, data->requested_cpi);
+        uint32_t cpi = atomic_get(&data->requested_cpi);
+        err = pmw3610_write_cpi(dev, cpi);
         if (!err) {
-            atomic_set(&data->applied_cpi, data->requested_cpi);
+            atomic_set(&data->applied_cpi, cpi);
         }
     }
 
@@ -668,6 +669,8 @@ static void pmw3610_activity_work(struct k_work *work) {
     }
 }
 
+static void pmw3610_cpi_work(struct k_work *work);
+
 static int pmw3610_init(const struct device *dev) {
     struct pixart_data *data = dev->data;
     const struct pixart_config *config = dev->config;
@@ -686,7 +689,7 @@ static int pmw3610_init(const struct device *dev) {
 
     pmw3610_settings_id_resolve(config->settings_id, config->dt_node_path, data->device_id);
 
-    data->requested_cpi = config->cpi;
+    atomic_set(&data->requested_cpi, config->cpi);
     atomic_set(&data->applied_cpi, config->cpi);
     atomic_set(&data->io_state, SENSOR_SUSPENDED);
     atomic_set(&data->active, true);
@@ -694,6 +697,7 @@ static int pmw3610_init(const struct device *dev) {
     // init trigger handler work
     k_work_init(&data->trigger_work, pmw3610_work_callback);
     k_work_init(&data->activity_work, pmw3610_activity_work);
+    k_work_init(&data->cpi_work, pmw3610_cpi_work);
 
     // Setup delayable and non-blocking init jobs, including following steps:
     // 1. power reset
@@ -949,35 +953,39 @@ int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_
     return 0;
 }
 
-static int apply_cpi(const struct device *dev, void *arg) {
-    struct pixart_data *data = dev->data;
-    uint32_t cpi = *(const uint32_t *)arg;
-    data->requested_cpi = cpi;
+static void pmw3610_cpi_work(struct k_work *work) {
+    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, cpi_work);
+    const struct device *dev = data->dev;
+    uint32_t cpi = atomic_get(&data->requested_cpi);
 
     /* Init or resume will apply the latest request if the device is offline. */
     if (!atomic_get(&data->ready) || cpi == atomic_get(&data->applied_cpi) ||
         !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
-        return 0;
+        return;
     }
     int ret = pmw3610_write_cpi(dev, cpi);
-    if (!ret) {
-        atomic_set(&data->applied_cpi, cpi);
-    } else {
+    if (ret) {
+        LOG_ERR("Failed to set CPI to %u: %d, reinitializing", cpi, ret);
         pmw3610_set_interrupt(dev, false);
         atomic_clear(&data->ready);
         pmw3610_restart_init(data);
-        return ret;
+        return;
     }
+    atomic_set(&data->applied_cpi, cpi);
     atomic_set(&data->io_state, SENSOR_IDLE);
-    return 0;
 }
 
 int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi) {
-    if (!dev) {
+    /* The work item is only initialized if device init succeeded. */
+    if (!dev || !device_is_ready(dev)) {
         return -ENODEV;
     }
     if (cpi < PMW3610_MIN_CPI || cpi > PMW3610_MAX_CPI) {
         return -EINVAL;
     }
-    return sensor_call(dev, apply_cpi, &cpi);
+
+    struct pixart_data *data = dev->data;
+    atomic_set(&data->requested_cpi, cpi);
+    int ret = k_work_submit_to_queue(&sensor_queue, &data->cpi_work);
+    return ret < 0 ? ret : 0;
 }
