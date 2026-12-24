@@ -133,11 +133,7 @@ class WestCommandsTests(unittest.TestCase):
                         "DT_COMPAT_HAS_OKAY_cormoran_pmw3610",
                     ],
                 ),
-                # Two PMW3610 devices in one firmware image (DESIGN.md Phase
-                # F): asserts each devicetree instance gets its own
-                # `zmk_custom_setting` entries (no symbol collisions), by
-                # name-mangled symbol in the linked ELF -- `nm` output looks
-                # like "200018e0 D pmw3610_setting_0_cpi".
+                # Each sensor has its own CPI setting and key buffer.
                 "pmw3610_settings_rpc_dual": ConfigAndDeviceTree(
                     config=[
                         "CONFIG_PMW3610=y",
@@ -150,16 +146,12 @@ class WestCommandsTests(unittest.TestCase):
                         "DT_COMPAT_HAS_OKAY_cormoran_pmw3610",
                     ],
                     elf_symbols=[
-                        "pmw3610_setting_0_cpi",
-                        "pmw3610_setting_1_cpi",
-                        "pmw3610_setting_0_force_awake",
-                        "pmw3610_setting_1_force_awake",
-                        "pmw3610_settings_id_0",
-                        "pmw3610_settings_id_1",
-                        # A hypothetical third instance's entries must not
-                        # accidentally exist (catches an off-by-one in the
-                        # DT_INST_FOREACH_STATUS_OKAY expansion).
-                        NotFound("pmw3610_setting_2_cpi"),
+                        "pmw3610_cpi_0",
+                        "pmw3610_cpi_1",
+                        "cpi_key_0",
+                        "cpi_key_1",
+                        NotFound("pmw3610_cpi_2"),
+                        NotFound("pmw3610_setting_0_force_awake"),
                     ],
                 ),
                 # Split keyboard build coverage (DESIGN.md Phase F). Peripheral

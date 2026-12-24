@@ -10,93 +10,73 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/input/input.h>
+#include <zephyr/init.h>
 #include <zephyr/pm/device.h>
 #include <zmk/keymap.h>
 #include <zmk/activity.h>
 #include <zmk/events/activity_state_changed.h>
 #include "pmw3610.h"
 #include <cormoran/pmw3610/pmw3610_api.h>
-#include <cormoran/pmw3610/pmw3610_settings_apply.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(pmw3610, CONFIG_PMW3610_LOG_LEVEL);
 
-//////// Frame capture defaults (see pmw3610_capture_frame) //////////
-// Official Pixel_Grab procedure from the PMW3610 datasheet (R2.4,
-// PIXEL_GRAB register 0x35 usage section + Figure 17 "Pixel Address Map
-// for 22x22").
-#define PMW3610_FRAME_CAPTURE_DEFAULT_PIXEL_COUNT 484 // 22 x 22 (datasheet)
-// Per-pixel "pixel ready" (OBSERVATION1 bit2) wait budget: number of 10ms
-// sleep+recheck retries before aborting the capture. The datasheet says
-// "wait for 10ms and verify again" without an explicit bound; default 3
-// retries, clamped to 1..100 when set per-request.
-#define PMW3610_FRAME_CAPTURE_DEFAULT_WAIT_RETRIES 3
-#define PMW3610_FRAME_CAPTURE_MAX_WAIT_RETRIES 100
-#define PMW3610_FRAME_CAPTURE_WAIT_MS 10
-// Actual polling period while waiting (finer than the 10ms datasheet wait
-// unit -- see pmw3610_capture_wait_bit()).
-#define PMW3610_FRAME_CAPTURE_POLL_MS 1
-// Wait budget (in PMW3610_FRAME_CAPTURE_WAIT_MS units) for the first
-// ready-bit waits after arming (step 8's 0x47 bit1 and the first pixel's
-// 0x2D bit2): the ready bits update once per sensor frame, and a sensor
-// woken from Rest3 (500ms/frame) may need most of a full rest-frame
-// interval before the force-run PERFORMANCE write takes effect. Measured
-// during Phase D hardware validation: the first capture after boot timed
-// out with only the per-pixel budget. 70 units = 700ms covers one full
-// Rest3 frame plus margin; once running, pixels advance at run-mode frame
-// rate and the (much smaller) per-pixel budget applies.
-#define PMW3610_FRAME_CAPTURE_STARTUP_WAIT_RETRIES 70
-// Datasheet procedure register values (steps 1-7 of the Pixel_Grab usage
-// section). 0xB4/0xD7 is an undocumented "page 1 magic enable"; 0x32=0x90
-// turns the test clock on (the same 0x32 register the smart-algorithm
-// logic writes 0x00/0x80 to -- the post-capture full re-init resets it).
-#define PMW3610_REG_PIXEL_GRAB_MAGIC 0xB4
-#define PMW3610_PIXEL_GRAB_MAGIC_VALUE 0xD7
-#define PMW3610_REG_TEST_CLK 0x32
-#define PMW3610_TEST_CLK_ON 0x90
-#define PMW3610_PIXEL_GRAB_ARM 0x01
-#define PMW3610_PRBS_READY_BIT BIT(1)    // 0x47 bit1: pixel grab armed/running
-#define PMW3610_PRBS_COMPLETE_BIT BIT(0) // 0x47 bit0: all 484 pixels read
-#define PMW3610_OBSERVATION1_PIXEL_RDY_BIT BIT(2)
-#define PMW3610_PIXEL_GRAB_VALID_BIT BIT(7)
-// Unconditional wall-clock bound on the whole procedure so a caller on the
-// Studio RPC thread can never be blocked indefinitely by a misbehaving
-// sensor. Independent of pixel_count / wait retries -- whichever bound is
-// hit first wins. Typical complete captures are far faster (measured
-// during Phase D hardware validation).
-#define PMW3610_FRAME_CAPTURE_TIMEOUT_MS 5000
+/* This worker owns the sensor's SPI sequences and motion accumulators. */
+static struct k_work_q sensor_queue;
+K_THREAD_STACK_DEFINE(sensor_stack, 1536);
 
-//////// Burst frame capture (FRAME_GRAB, register 0x36) defaults //////////
-// See DESIGN.md Phase G / docs/pmw3610.md "Frame Capture burst" (method 1)
-// and the reference Arduino sketch
-// (trackball-frame-visualizer/.../xiao_nRF52840_pmw3610_burst.ino). Used
-// only when `!config->disable_burst_read` (4-wire wiring, dedicated
-// MISO + CS/NCS); the 3-wire per-pixel PIXEL_GRAB path above is untouched.
-//
-// PERFORMANCE forced to exactly 0xF1 (not the read-modify-write
-// `(perf & 0x0F) | 0xF0` pmw3610_frame_capture_force_run_mode() uses) --
-// this is the literal value the burst procedure re-arms with on every
-// frame, matching the Arduino reference and DESIGN.md G.1 step 1.
-#define PMW3610_FRAME_GRAB_PERFORMANCE_FORCE_RUN 0xF1
-// Test clock "on" value for the burst path -- NOTE this differs from
-// PMW3610_TEST_CLK_ON (0x90) used by the per-pixel path above; the burst
-// variant is 0x10 (confirm on hardware, DESIGN.md G.1's byte-format
-// caveat).
-#define PMW3610_TEST_CLK_BURST_ON 0x10
-// FRAME_GRAB (0x36) enable bit ("FG_EN").
-#define PMW3610_FRAME_GRAB_ENABLE 0x80
-// Wait after arming FG_EN for one fresh frame to latch before the burst
-// read. This is the driver default when the request does not override it
-// (see the max_invalid_retries reinterpretation in
-// pmw3610_frame_capture_read()). Hardware validation (DESIGN.md G.6) swept
-// this on real hardware: coherent full frames hold down to 4ms (~78 fps),
-// but 3ms and below intermittently stream stale/garbled frames (still
-// reported complete). 5ms (~72 fps streaming) keeps one step of margin
-// above that 4ms boundary against sensor/scene/temperature variation. The
-// Arduino reference uses a more conservative fixed 10ms.
-#define PMW3610_FRAME_CAPTURE_BURST_POST_ARM_WAIT_MS 5
-// Clamp range for the request-supplied post-arm wait override.
-#define PMW3610_FRAME_CAPTURE_BURST_POST_ARM_WAIT_MAX_MS 100
+enum sensor_io_state {
+    SENSOR_IDLE,
+    SENSOR_BUSY,
+    SENSOR_SUSPENDED,
+};
+
+static int sensor_queue_init(void) {
+    static const struct k_work_queue_config config = {.name = "PMW3610"};
+    k_work_queue_start(&sensor_queue, sensor_stack, K_THREAD_STACK_SIZEOF(sensor_stack),
+                       CONFIG_SYSTEM_WORKQUEUE_PRIORITY, &config);
+    return 0;
+}
+
+SYS_INIT(sensor_queue_init, POST_KERNEL, 0);
+
+struct sensor_request {
+    struct k_work work;
+    const struct device *dev;
+    int (*execute)(const struct device *, void *);
+    void *arg;
+    int result;
+};
+
+static void sensor_request_run(struct k_work *work) {
+    struct sensor_request *request = CONTAINER_OF(work, struct sensor_request, work);
+    request->result = request->execute(request->dev, request->arg);
+}
+
+/* Studio and split relay may wait for a result. The system queue must stay
+ * available to scan keys, including while the sensor's SPI is stalled. */
+static int sensor_call(const struct device *dev, int (*execute)(const struct device *, void *),
+                       void *arg) {
+    if (k_is_in_isr()) {
+        return -EWOULDBLOCK;
+    }
+    if (k_current_get() == k_work_queue_thread_get(&sensor_queue)) {
+        return execute(dev, arg);
+    }
+    if (k_current_get() == k_work_queue_thread_get(&k_sys_work_q)) {
+        return -EWOULDBLOCK;
+    }
+
+    struct sensor_request request = {.dev = dev, .execute = execute, .arg = arg};
+    struct k_work_sync sync;
+    k_work_init(&request.work, sensor_request_run);
+    int ret = k_work_submit_to_queue(&sensor_queue, &request.work);
+    if (ret < 0) {
+        return ret;
+    }
+    k_work_flush(&request.work, &sync);
+    return request.result;
+}
 
 //////// Sensor initialization steps definition //////////
 // init is done in non-blocking manner (i.e., async), a //
@@ -162,55 +142,6 @@ static int pmw3610_read_reg(const struct device *dev, uint8_t addr, uint8_t *val
     return pmw3610_read(dev, addr, value, 1);
 }
 
-/* Max bytes per SPI sub-transfer for the burst frame read. The nRF SPIM
- * EasyDMA truncates a single transfer at 255 bytes on this SoC even though
- * the devicetree advertises 16-bit MAXCNT -- measured on hardware
- * (DESIGN.md Phase G.6): a one-shot 484-byte read returns real data only
- * through offset 254 and silently zero-fills the rest, with the cutoff at a
- * fixed absolute offset of 255 independent of the requested length. Staying
- * safely under 255 per sub-transfer avoids it. */
-#define PMW3610_BURST_MAX_XFER 240U
-/* 8 * 240 = 1920 px, well above the 484-pixel full frame -- an upper bound
- * so the rx descriptor array can live on the stack. */
-#define PMW3610_BURST_MAX_SEGMENTS 8U
-
-/* Burst-read `len` pixel bytes from MOTION_BURST (0x12) in a SINGLE CS-held
- * SPI transaction, presenting the destination as multiple
- * <=PMW3610_BURST_MAX_XFER rx buffers so the nRF SPIM driver issues
- * back-to-back EasyDMA transfers (each under the 255-byte cap above) with
- * chip-select asserted the whole time. Chip-select must not toggle
- * mid-frame: the sensor's frame-grab read pointer only advances while NCS is
- * held low across the whole readout (matching the reference Arduino sketch's
- * single NCS-low burst), so splitting into separate spi_transceive calls
- * would re-read from pixel 0 each time. Caller holds data->lock. */
-static int pmw3610_burst_read_frame(const struct device *dev, uint8_t *buf, uint16_t len) {
-    const struct pixart_config *cfg = dev->config;
-    uint8_t addr = PMW3610_REG_MOTION_BURST;
-    const struct spi_buf tx_buf = {.buf = &addr, .len = sizeof(addr)};
-    const struct spi_buf_set tx = {.buffers = &tx_buf, .count = 1};
-
-    /* rx[0] discards the byte clocked out while `addr` is sent; the rest
-     * receive the frame in <=PMW3610_BURST_MAX_XFER segments. */
-    struct spi_buf rx_buf[1 + PMW3610_BURST_MAX_SEGMENTS];
-    size_t n = 0;
-    rx_buf[n++] = (struct spi_buf){.buf = NULL, .len = sizeof(addr)};
-
-    uint16_t off = 0;
-    while (off < len && n < ARRAY_SIZE(rx_buf)) {
-        uint16_t seg = MIN((uint16_t)PMW3610_BURST_MAX_XFER, (uint16_t)(len - off));
-        rx_buf[n++] = (struct spi_buf){.buf = &buf[off], .len = seg};
-        off += seg;
-    }
-    if (off < len) {
-        LOG_ERR("Frame capture (burst): %u px exceeds %u-segment budget", len,
-                PMW3610_BURST_MAX_SEGMENTS);
-        return -EINVAL;
-    }
-
-    const struct spi_buf_set rx = {.buffers = rx_buf, .count = n};
-    return spi_transceive_dt(&cfg->spi, &tx, &rx);
-}
-
 static int pmw3610_write_reg(const struct device *dev, uint8_t addr, uint8_t value) {
     const struct pixart_config *cfg = dev->config;
     uint8_t write_buf[] = {addr | SPI_WRITE_BIT, value};
@@ -226,20 +157,20 @@ static int pmw3610_write_reg(const struct device *dev, uint8_t addr, uint8_t val
 }
 
 static int pmw3610_write(const struct device *dev, uint8_t reg, uint8_t val) {
-    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
-    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
-
-    int err = pmw3610_write_reg(dev, reg, val);
-    if (unlikely(err != 0)) {
+    int err = pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
+    if (err) {
         return err;
     }
+    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
 
-    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
-    return 0;
+    err = pmw3610_write_reg(dev, reg, val);
+    int clock_err =
+        pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
+    return err ? err : clock_err;
 }
 
-/* Caller must hold data->lock (composite multi-write sequence). */
-static int pmw3610_set_cpi_locked(const struct device *dev, uint32_t cpi) {
+/* Called on the sensor queue with I/O claimed. */
+static int pmw3610_write_cpi(const struct device *dev, uint32_t cpi) {
     /* Set resolution with CPI step of 200 cpi
      * 0x1: 200 cpi (minimum cpi)
      * 0x2: 400 cpi
@@ -256,30 +187,25 @@ static int pmw3610_set_cpi_locked(const struct device *dev, uint32_t cpi) {
     uint8_t value = (cpi / 200);
     LOG_INF("Setting CPI to %u (reg value 0x%x)", cpi, value);
 
-    /* set the cpi */
-    uint8_t addr[] = {0x7F, PMW3610_REG_RES_STEP, 0x7F};
-    uint8_t data[] = {0xFF, value, 0x00};
-
-    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
-    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
-
-    /* Write data */
-    int err;
-    for (size_t i = 0; i < sizeof(data); i++) {
-        err = pmw3610_write_reg(dev, addr[i], data[i]);
-        if (err) {
-            LOG_ERR("Burst write failed on SPI write (data)");
-            break;
-        }
-    }
-    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
-
+    int err = pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
     if (err) {
-        LOG_ERR("Failed to set CPI");
         return err;
     }
+    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
 
-    return 0;
+    err = pmw3610_write_reg(dev, 0x7F, 0xFF);
+    if (!err) {
+        err = pmw3610_write_reg(dev, PMW3610_REG_RES_STEP, value);
+    }
+
+    /* Restore the navigation page even when setting the resolution failed. */
+    int page_err = pmw3610_write_reg(dev, 0x7F, 0x00);
+    int clock_err =
+        pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
+    if (err) {
+        return err;
+    }
+    return page_err ? page_err : clock_err;
 }
 
 /* Set sampling rate in each mode (in ms) */
@@ -369,18 +295,10 @@ static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr
     return err;
 }
 
-/* Set the performance (force-awake) register.
- *
- * `force_awake_runtime` reflects the current runtime force-awake flag (from
- * pixart_data.runtime.force_awake, which may differ from the DT
- * force-awake property once changed via settings/RPC). When disabled, the
- * performance register is left untouched (matches previous behavior where
- * config->force_awake gated the whole function). */
-static int pmw3610_set_performance(const struct device *dev, bool force_awake_runtime,
-                                   bool enabled) {
+static int pmw3610_set_performance(const struct device *dev, bool force_awake, bool enabled) {
     int err = 0;
 
-    if (force_awake_runtime) {
+    if (force_awake) {
         uint8_t value;
         err = pmw3610_read_reg(dev, PMW3610_REG_PERFORMANCE, &value);
         if (err) {
@@ -466,55 +384,48 @@ static int pmw3610_async_init_configure(const struct device *dev) {
         err = pmw3610_read_reg(dev, reg, buf);
     }
 
-    // Overlay persisted/effective custom-setting values onto the runtime
-    // config before it is applied to hardware below. This runs strictly
-    // after main()'s settings_load() has returned (see
-    // pmw3610_settings_apply.h for why there is no boot-ordering race),
-    // and before `data->ready` is set, so the immediate-push branches in
-    // the pmw3610_set_* setters are no-ops here -- only the in-memory
-    // struct is updated, then applied once below.
-    if (IS_ENABLED(CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS)) {
-        pmw3610_settings_apply_to_device(dev);
-    }
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    struct pixart_runtime_config rt = data->runtime;
-    k_mutex_unlock(&data->lock);
-
     if (!err) {
-        err = pmw3610_set_performance(dev, rt.force_awake, true);
+        const struct pixart_config *config = dev->config;
+        err = pmw3610_set_performance(dev, config->force_awake, atomic_get(&data->active));
     }
 
     if (!err) {
-        k_mutex_lock(&data->lock, K_FOREVER);
-        err = pmw3610_set_cpi_locked(dev, rt.cpi);
-        k_mutex_unlock(&data->lock);
+        err = pmw3610_write_cpi(dev, data->requested_cpi);
+        if (!err) {
+            atomic_set(&data->applied_cpi, data->requested_cpi);
+        }
     }
 
     if (!err) {
-        err = pmw3610_set_downshift_time(dev, PMW3610_REG_RUN_DOWNSHIFT, rt.run_downshift_ms, 0);
+        err = pmw3610_set_downshift_time(dev, PMW3610_REG_RUN_DOWNSHIFT,
+                                         CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS, 0);
     }
 
     if (!err) {
-        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST1_DOWNSHIFT, rt.rest1_downshift_ms,
-                                         rt.rest1_sample_ms);
+        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST1_DOWNSHIFT,
+                                         CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,
+                                         CONFIG_PMW3610_REST1_SAMPLE_TIME_MS);
     }
 
     if (!err) {
-        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST2_DOWNSHIFT, rt.rest2_downshift_ms,
-                                         rt.rest2_sample_ms);
+        err = pmw3610_set_downshift_time(dev, PMW3610_REG_REST2_DOWNSHIFT,
+                                         CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,
+                                         CONFIG_PMW3610_REST2_SAMPLE_TIME_MS);
     }
 
     if (!err) {
-        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST1_RATE, rt.rest1_sample_ms);
+        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST1_RATE,
+                                      CONFIG_PMW3610_REST1_SAMPLE_TIME_MS);
     }
 
     if (!err) {
-        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST2_RATE, rt.rest2_sample_ms);
+        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST2_RATE,
+                                      CONFIG_PMW3610_REST2_SAMPLE_TIME_MS);
     }
 
     if (!err) {
-        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST3_RATE, rt.rest3_sample_ms);
+        err = pmw3610_set_sample_time(dev, PMW3610_REG_REST3_RATE,
+                                      CONFIG_PMW3610_REST3_SAMPLE_TIME_MS);
     }
 
     if (err) {
@@ -525,9 +436,7 @@ static int pmw3610_async_init_configure(const struct device *dev) {
     return 0;
 }
 
-static void pmw3610_async_init(struct k_work *work) {
-    struct k_work_delayable *work2 = (struct k_work_delayable *)work;
-    struct pixart_data *data = CONTAINER_OF(work2, struct pixart_data, init_work);
+static void pmw3610_init_step(struct pixart_data *data) {
     const struct device *dev = data->dev;
     int current_step = data->async_init_step;
     LOG_INF("PMW3610 async init step %d", current_step);
@@ -537,15 +446,17 @@ static void pmw3610_async_init(struct k_work *work) {
         return;
     }
 
-    data->err = async_init_fn[current_step](dev);
-    if (data->err) {
+    int err = async_init_fn[current_step](dev);
+    atomic_set(&data->err, err);
+    if (err) {
         if (data->async_init_retry_count < 10) {
             data->async_init_retry_count++;
             data->async_init_step = 0;
             LOG_WRN("PMW3610 async init step %d failed, retrying from "
                     "beginning(%d/10)",
                     current_step, data->async_init_retry_count);
-            k_work_schedule(&data->init_work, K_MSEC(async_init_delay[current_step]));
+            k_work_schedule_for_queue(&sensor_queue, &data->init_work,
+                                      K_MSEC(async_init_delay[current_step]));
             return;
         }
         LOG_ERR("PMW3610 initialization failed in step %d", current_step);
@@ -553,12 +464,22 @@ static void pmw3610_async_init(struct k_work *work) {
         int next_step = ++data->async_init_step;
 
         if (next_step == ASYNC_INIT_STEP_COUNT) {
-            data->ready = true; // sensor is ready to work
+            atomic_set(&data->ready, true); // sensor is ready to work
             LOG_INF("PMW3610 initialized");
             pmw3610_set_interrupt(dev, true);
         } else if (next_step < ASYNC_INIT_STEP_COUNT) {
-            k_work_schedule(&data->init_work, K_MSEC(async_init_delay[next_step]));
-        } // else : can happen by suspend?
+            k_work_schedule_for_queue(&sensor_queue, &data->init_work,
+                                      K_MSEC(async_init_delay[next_step]));
+        }
+    }
+}
+
+static void pmw3610_async_init(struct k_work *work) {
+    struct pixart_data *data =
+        CONTAINER_OF(k_work_delayable_from_work(work), struct pixart_data, init_work);
+    if (atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        pmw3610_init_step(data);
+        atomic_set(&data->io_state, SENSOR_IDLE);
     }
 }
 
@@ -567,25 +488,7 @@ static int pmw3610_report_data(const struct device *dev) {
     const struct pixart_config *config = dev->config;
     uint8_t buf[PMW3610_BURST_SIZE];
 
-    if (unlikely(!data->ready)) {
-        LOG_WRN("Device is not initialized yet");
-        return -EBUSY;
-    }
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    if (unlikely(data->capture_active)) {
-        /* A frame capture is in progress on another thread (e.g. Studio
-         * RPC). It already disables the motion IRQ, but the trigger work
-         * item may have been queued just before that happened -- skip
-         * touching the sensor here rather than interleaving SPI
-         * transactions with the capture loop. */
-        k_mutex_unlock(&data->lock);
-        return 0;
-    }
-    struct pixart_runtime_config rt = data->runtime;
-    k_mutex_unlock(&data->lock);
-
-    uint32_t report_interval_min_ms = rt.report_interval_min_ms;
+    uint32_t report_interval_min_ms = CONFIG_PMW3610_REPORT_INTERVAL_MIN;
     int64_t now = k_uptime_get();
 
     if (!config->disable_burst_read) {
@@ -612,27 +515,25 @@ static int pmw3610_report_data(const struct device *dev) {
     int16_t y = TOINT16((buf[PMW3610_Y_L_POS] + ((buf[PMW3610_XY_H_POS] & 0x0F) << 8)), 12);
     LOG_DBG("x/y: %d/%d", x, y);
 
-    if (rt.swap_xy) {
+    if (IS_ENABLED(CONFIG_PMW3610_SWAP_XY)) {
         int16_t a = x;
         x = y;
         y = a;
     }
-    if (rt.invert_x) {
+    if (IS_ENABLED(CONFIG_PMW3610_INVERT_X)) {
         x = -x;
     }
-    if (rt.invert_y) {
+    if (IS_ENABLED(CONFIG_PMW3610_INVERT_Y)) {
         y = -y;
     }
 
-    if (rt.smart_algorithm) {
+    if (IS_ENABLED(CONFIG_PMW3610_SMART_ALGORITHM)) {
         int16_t shutter =
             ((int16_t)(buf[PMW3610_SHUTTER_H_POS] & 0x01) << 8) + buf[PMW3610_SHUTTER_L_POS];
-        if (data->sw_smart_flag && shutter < 45) {
-            pmw3610_write(dev, 0x32, 0x00);
+        if (data->sw_smart_flag && shutter < 45 && pmw3610_write(dev, 0x32, 0x00) == 0) {
             data->sw_smart_flag = false;
         }
-        if (!data->sw_smart_flag && shutter > 45) {
-            pmw3610_write(dev, 0x32, 0x80);
+        if (!data->sw_smart_flag && shutter > 45 && pmw3610_write(dev, 0x32, 0x80) == 0) {
             data->sw_smart_flag = true;
         }
     }
@@ -685,14 +586,19 @@ static void pmw3610_gpio_callback(const struct device *gpiob, struct gpio_callba
     struct pixart_data *data = CONTAINER_OF(cb, struct pixart_data, irq_gpio_cb);
     const struct device *dev = data->dev;
     pmw3610_set_interrupt(dev, false);
-    k_work_submit(&data->trigger_work);
+    k_work_submit_to_queue(&sensor_queue, &data->trigger_work);
 }
 
 static void pmw3610_work_callback(struct k_work *work) {
     struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
-    pmw3610_report_data(dev);
-    pmw3610_set_interrupt(dev, true);
+    if (atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        if (atomic_get(&data->ready)) {
+            pmw3610_report_data(dev);
+            pmw3610_set_interrupt(dev, true);
+        }
+        atomic_set(&data->io_state, SENSOR_IDLE);
+    }
 }
 
 static int pmw3610_enable_irq(const struct device *dev) {
@@ -728,24 +634,38 @@ static int pmw3610_disable_irq(const struct device *dev) {
     return ret;
 }
 
+static void pmw3610_restart_init(struct pixart_data *data) {
+    data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+    data->async_init_retry_count = 0;
+    data->sw_smart_flag = false;
+    data->dx = 0;
+    data->dy = 0;
+    data->last_smp_time = 0;
+    data->last_rpt_time = 0;
+    atomic_set(&data->io_state, SENSOR_IDLE);
+    k_work_reschedule_for_queue(&sensor_queue, &data->init_work,
+                                K_MSEC(async_init_delay[ASYNC_INIT_STEP_POWER_UP]));
+}
+
 static int pmw3610_resume(const struct device *dev) {
     struct pixart_data *data = dev->data;
-    const struct pixart_config *config = dev->config;
     int err = pmw3610_enable_irq(dev);
     if (err) {
         return err;
     }
-    if (data->ready) {
-        return pmw3610_set_interrupt(dev, true);
-    }
-    data->async_init_step = 0;
-    data->async_init_retry_count = 0;
-    /* Re-init starts with a power-up reset that clears the sensor's 0x32
-     * register; reset the host-side smart-algorithm flag to match (see the
-     * same reset in pmw3610_capture_frame_recover_locked()). */
-    data->sw_smart_flag = false;
-    k_work_schedule(&data->init_work, K_MSEC(async_init_delay[data->async_init_step]));
+
+    pmw3610_restart_init(data);
     return 0;
+}
+
+static void pmw3610_activity_work(struct k_work *work) {
+    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, activity_work);
+    if (atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        if (atomic_get(&data->ready)) {
+            pmw3610_set_performance(data->dev, true, atomic_get(&data->active));
+        }
+        atomic_set(&data->io_state, SENSOR_IDLE);
+    }
 }
 
 static int pmw3610_init(const struct device *dev) {
@@ -766,35 +686,14 @@ static int pmw3610_init(const struct device *dev) {
 
     pmw3610_settings_id_resolve(config->settings_id, config->dt_node_path, data->device_id);
 
-    k_mutex_init(&data->lock);
-
-    // Seed runtime config from Kconfig/DT defaults. When
-    // CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS is enabled, the settings module
-    // overwrites these fields (before async init completes, or immediately
-    // via the setters once it does) with the persisted/effective setting
-    // values.
-    data->runtime = (struct pixart_runtime_config){
-        .cpi = config->cpi,
-        .swap_xy = IS_ENABLED(CONFIG_PMW3610_SWAP_XY),
-        .invert_x = IS_ENABLED(CONFIG_PMW3610_INVERT_X),
-        .invert_y = IS_ENABLED(CONFIG_PMW3610_INVERT_Y),
-        .force_awake = config->force_awake,
-        .smart_algorithm = IS_ENABLED(CONFIG_PMW3610_SMART_ALGORITHM),
-        .run_downshift_ms = CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS,
-        .rest1_downshift_ms = CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,
-        .rest2_downshift_ms = CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,
-        .rest1_sample_ms = CONFIG_PMW3610_REST1_SAMPLE_TIME_MS,
-        .rest2_sample_ms = CONFIG_PMW3610_REST2_SAMPLE_TIME_MS,
-        .rest3_sample_ms = CONFIG_PMW3610_REST3_SAMPLE_TIME_MS,
-        .report_interval_min_ms = CONFIG_PMW3610_REPORT_INTERVAL_MIN,
-    };
-    data->dx = 0;
-    data->dy = 0;
-    data->last_smp_time = 0;
-    data->last_rpt_time = 0;
+    data->requested_cpi = config->cpi;
+    atomic_set(&data->applied_cpi, config->cpi);
+    atomic_set(&data->io_state, SENSOR_SUSPENDED);
+    atomic_set(&data->active, true);
 
     // init trigger handler work
     k_work_init(&data->trigger_work, pmw3610_work_callback);
+    k_work_init(&data->activity_work, pmw3610_activity_work);
 
     // Setup delayable and non-blocking init jobs, including following steps:
     // 1. power reset
@@ -815,53 +714,11 @@ static int pmw3610_init(const struct device *dev) {
 
 static int pmw3610_attr_set(const struct device *dev, enum sensor_channel chan,
                             enum sensor_attribute attr, const struct sensor_value *val) {
-    struct pixart_data *data = dev->data;
-    int err;
-
-    if (unlikely(chan != SENSOR_CHAN_ALL)) {
+    if (chan != SENSOR_CHAN_ALL || (uint32_t)attr != PMW3610_ATTR_CPI) {
         return -ENOTSUP;
     }
 
-    if (unlikely(!data->ready)) {
-        LOG_DBG("Device is not initialized yet");
-        return -EBUSY;
-    }
-
-    switch ((uint32_t)attr) {
-    case PMW3610_ATTR_CPI:
-        err = pmw3610_set_cpi_runtime(dev, PMW3610_SVALUE_TO_CPI(*val));
-        break;
-
-    case PMW3610_ATTR_RUN_DOWNSHIFT_TIME:
-        err = pmw3610_set_run_downshift_ms(dev, PMW3610_SVALUE_TO_TIME(*val));
-        break;
-
-    case PMW3610_ATTR_REST1_DOWNSHIFT_TIME:
-        err = pmw3610_set_rest1_downshift_ms(dev, PMW3610_SVALUE_TO_TIME(*val));
-        break;
-
-    case PMW3610_ATTR_REST2_DOWNSHIFT_TIME:
-        err = pmw3610_set_rest2_downshift_ms(dev, PMW3610_SVALUE_TO_TIME(*val));
-        break;
-
-    case PMW3610_ATTR_REST1_SAMPLE_TIME:
-        err = pmw3610_set_rest1_sample_ms(dev, PMW3610_SVALUE_TO_TIME(*val));
-        break;
-
-    case PMW3610_ATTR_REST2_SAMPLE_TIME:
-        err = pmw3610_set_rest2_sample_ms(dev, PMW3610_SVALUE_TO_TIME(*val));
-        break;
-
-    case PMW3610_ATTR_REST3_SAMPLE_TIME:
-        err = pmw3610_set_rest3_sample_ms(dev, PMW3610_SVALUE_TO_TIME(*val));
-        break;
-
-    default:
-        LOG_ERR("Unknown attribute");
-        err = -ENOTSUP;
-    }
-
-    return err;
+    return pmw3610_set_cpi_runtime(dev, PMW3610_SVALUE_TO_CPI(*val));
 }
 
 static const struct sensor_driver_api pmw3610_driver_api = {
@@ -871,27 +728,20 @@ static const struct sensor_driver_api pmw3610_driver_api = {
 #if IS_ENABLED(CONFIG_PM_DEVICE)
 
 static int pmw3610_suspend(const struct device *dev) {
-    const struct pixart_config *config = dev->config;
     struct pixart_data *data = dev->data;
-    LOG_DBG("Suspend PMW3610");
-    if (!data->ready) {
-        k_work_cancel_delayable(&data->init_work);
+    if (!atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_SUSPENDED)) {
+        /* ZMK retries sleep on the next activity timer tick. */
+        return -EBUSY;
     }
-    data->ready = false;
-    data->async_init_step = ASYNC_INIT_STEP_COUNT; // to finish on-going async init step
-    data->async_init_retry_count = 0;
 
     int ret = pmw3610_disable_irq(dev);
     if (ret < 0) {
+        atomic_set(&data->io_state, SENSOR_IDLE);
+        pmw3610_set_interrupt(dev, atomic_get(&data->ready));
         return ret;
     }
-    // Below code doesn't work. PMW3610 doesn't wake up from shutdown mode (if
-    // NCS is always active?)
-    // ret = pmw3610_write_reg(dev, PMW3610_REG_SHUTDOWN,
-    //                         PMW3610_SHUTDOWN_CMD_SHUTDOWN);
-    // if (ret < 0) {
-    //     return ret;
-    // }
+    k_work_cancel_delayable(&data->init_work);
+    atomic_clear(&data->ready);
     return 0;
 }
 
@@ -951,13 +801,11 @@ static int on_activity_state(const zmk_event_t *eh) {
     for (size_t i = 0; i < ARRAY_SIZE(pmw3610_devs); i++) {
         const struct device *dev = pmw3610_devs[i];
         struct pixart_data *data = dev->data;
-        if (!data->ready) {
-            continue;
+        const struct pixart_config *config = dev->config;
+        if (config->force_awake && device_is_ready(dev)) {
+            atomic_set(&data->active, enable);
+            k_work_submit_to_queue(&sensor_queue, &data->activity_work);
         }
-        k_mutex_lock(&data->lock, K_FOREVER);
-        bool force_awake = data->runtime.force_awake;
-        k_mutex_unlock(&data->lock);
-        pmw3610_set_performance(dev, force_awake, enable);
     }
 
     return 0;
@@ -982,7 +830,7 @@ bool pmw3610_is_ready(const struct device *dev) {
         return false;
     }
     struct pixart_data *data = dev->data;
-    return data->ready;
+    return atomic_get(&data->ready);
 }
 
 int pmw3610_get_device_id(const struct device *dev, char *buf, size_t buf_len) {
@@ -1000,40 +848,43 @@ int pmw3610_get_init_error(const struct device *dev) {
         return -ENODEV;
     }
     struct pixart_data *data = dev->data;
-    return data->err;
+    return atomic_get(&data->err);
+}
+
+struct register_read {
+    uint8_t address;
+    uint8_t *value;
+};
+
+static int read_register(const struct device *dev, void *arg) {
+    struct pixart_data *data = dev->data;
+    struct register_read *read = arg;
+    if (!atomic_get(&data->ready) || !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        return -EBUSY;
+    }
+    int ret = pmw3610_read_reg(dev, read->address, read->value);
+    atomic_set(&data->io_state, SENSOR_IDLE);
+    return ret;
 }
 
 int pmw3610_read_register(const struct device *dev, uint8_t addr, uint8_t *value) {
-    if (!dev) {
-        return -ENODEV;
+    if (!dev || !value) {
+        return -EINVAL;
     }
-    return pmw3610_read_reg(dev, addr, value);
+    struct register_read read = {.address = addr, .value = value};
+    return sensor_call(dev, read_register, &read);
 }
 
-int pmw3610_write_register(const struct device *dev, uint8_t addr, uint8_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
+static int read_diagnostics(const struct device *dev, void *arg) {
     struct pixart_data *data = dev->data;
-    k_mutex_lock(&data->lock, K_FOREVER);
-    int err = pmw3610_write(dev, addr, value);
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-int pmw3610_read_diagnostics(const struct device *dev, struct pmw3610_diagnostics *out) {
-    if (!dev || !out) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-    if (!data->ready) {
+    struct pmw3610_diagnostics *out = arg;
+    if (!atomic_get(&data->ready) || !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
         return -EBUSY;
     }
 
     uint8_t squal, shutter_hi, shutter_lo, pix_max, pix_avg, pix_min;
     int err;
 
-    k_mutex_lock(&data->lock, K_FOREVER);
     do {
         if ((err = pmw3610_read_reg(dev, PMW3610_REG_SQUAL, &squal)) != 0) {
             break;
@@ -1052,7 +903,7 @@ int pmw3610_read_diagnostics(const struct device *dev, struct pmw3610_diagnostic
         }
         err = pmw3610_read_reg(dev, PMW3610_REG_PIX_MIN, &pix_min);
     } while (0);
-    k_mutex_unlock(&data->lock);
+    atomic_set(&data->io_state, SENSOR_IDLE);
 
     if (err) {
         return err;
@@ -1066,31 +917,58 @@ int pmw3610_read_diagnostics(const struct device *dev, struct pmw3610_diagnostic
     return 0;
 }
 
+int pmw3610_read_diagnostics(const struct device *dev, struct pmw3610_diagnostics *out) {
+    if (!dev || !out) {
+        return -EINVAL;
+    }
+    return sensor_call(dev, read_diagnostics, out);
+}
+
 int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_config *out) {
     if (!dev || !out) {
         return -ENODEV;
     }
     struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    struct pixart_runtime_config rt = data->runtime;
-    k_mutex_unlock(&data->lock);
+    const struct pixart_config *config = dev->config;
 
     *out = (struct pmw3610_runtime_config){
-        .cpi = rt.cpi,
-        .swap_xy = rt.swap_xy,
-        .invert_x = rt.invert_x,
-        .invert_y = rt.invert_y,
-        .force_awake = rt.force_awake,
-        .smart_algorithm = rt.smart_algorithm,
-        .run_downshift_ms = rt.run_downshift_ms,
-        .rest1_downshift_ms = rt.rest1_downshift_ms,
-        .rest2_downshift_ms = rt.rest2_downshift_ms,
-        .rest1_sample_ms = rt.rest1_sample_ms,
-        .rest2_sample_ms = rt.rest2_sample_ms,
-        .rest3_sample_ms = rt.rest3_sample_ms,
-        .report_interval_min_ms = rt.report_interval_min_ms,
+        .cpi = atomic_get(&data->applied_cpi),
+        .swap_xy = IS_ENABLED(CONFIG_PMW3610_SWAP_XY),
+        .invert_x = IS_ENABLED(CONFIG_PMW3610_INVERT_X),
+        .invert_y = IS_ENABLED(CONFIG_PMW3610_INVERT_Y),
+        .force_awake = config->force_awake,
+        .smart_algorithm = IS_ENABLED(CONFIG_PMW3610_SMART_ALGORITHM),
+        .run_downshift_ms = CONFIG_PMW3610_RUN_DOWNSHIFT_TIME_MS,
+        .rest1_downshift_ms = CONFIG_PMW3610_REST1_DOWNSHIFT_TIME_MS,
+        .rest2_downshift_ms = CONFIG_PMW3610_REST2_DOWNSHIFT_TIME_MS,
+        .rest1_sample_ms = CONFIG_PMW3610_REST1_SAMPLE_TIME_MS,
+        .rest2_sample_ms = CONFIG_PMW3610_REST2_SAMPLE_TIME_MS,
+        .rest3_sample_ms = CONFIG_PMW3610_REST3_SAMPLE_TIME_MS,
+        .report_interval_min_ms = CONFIG_PMW3610_REPORT_INTERVAL_MIN,
     };
+    return 0;
+}
+
+static int apply_cpi(const struct device *dev, void *arg) {
+    struct pixart_data *data = dev->data;
+    uint32_t cpi = *(const uint32_t *)arg;
+    data->requested_cpi = cpi;
+
+    /* Init or resume will apply the latest request if the device is offline. */
+    if (!atomic_get(&data->ready) || cpi == atomic_get(&data->applied_cpi) ||
+        !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        return 0;
+    }
+    int ret = pmw3610_write_cpi(dev, cpi);
+    if (!ret) {
+        atomic_set(&data->applied_cpi, cpi);
+    } else {
+        pmw3610_set_interrupt(dev, false);
+        atomic_clear(&data->ready);
+        pmw3610_restart_init(data);
+        return ret;
+    }
+    atomic_set(&data->io_state, SENSOR_IDLE);
     return 0;
 }
 
@@ -1101,626 +979,5 @@ int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi) {
     if (cpi < PMW3610_MIN_CPI || cpi > PMW3610_MAX_CPI) {
         return -EINVAL;
     }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->runtime.cpi = cpi;
-    int err = data->ready ? pmw3610_set_cpi_locked(dev, cpi) : 0;
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-int pmw3610_set_run_downshift_ms(const struct device *dev, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    if (value < 32 || value > 8160) {
-        return -EINVAL;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->runtime.run_downshift_ms = value;
-    int err =
-        data->ready ? pmw3610_set_downshift_time(dev, PMW3610_REG_RUN_DOWNSHIFT, value, 0) : 0;
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-int pmw3610_set_rest1_downshift_ms(const struct device *dev, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    uint32_t sample_ms = data->runtime.rest1_sample_ms;
-    uint32_t mintime = 16 * sample_ms;
-    uint32_t maxtime = 255 * 16 * sample_ms;
-    if (value < mintime || value > maxtime) {
-        k_mutex_unlock(&data->lock);
-        return -EINVAL;
-    }
-    data->runtime.rest1_downshift_ms = value;
-    int err = data->ready
-                  ? pmw3610_set_downshift_time(dev, PMW3610_REG_REST1_DOWNSHIFT, value, sample_ms)
-                  : 0;
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-int pmw3610_set_rest2_downshift_ms(const struct device *dev, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    uint32_t sample_ms = data->runtime.rest2_sample_ms;
-    uint32_t mintime = 128 * sample_ms;
-    uint32_t maxtime = 255 * 128 * sample_ms;
-    if (value < mintime || value > maxtime) {
-        k_mutex_unlock(&data->lock);
-        return -EINVAL;
-    }
-    data->runtime.rest2_downshift_ms = value;
-    int err = data->ready
-                  ? pmw3610_set_downshift_time(dev, PMW3610_REG_REST2_DOWNSHIFT, value, sample_ms)
-                  : 0;
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-static int pmw3610_set_sample_ms_common(const struct device *dev, uint8_t reg_addr,
-                                        uint32_t *runtime_field, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    if (value < 10 || value > 2550) {
-        return -EINVAL;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    *runtime_field = value;
-    int err = data->ready ? pmw3610_set_sample_time(dev, reg_addr, value) : 0;
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-int pmw3610_set_rest1_sample_ms(const struct device *dev, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-    return pmw3610_set_sample_ms_common(dev, PMW3610_REG_REST1_RATE, &data->runtime.rest1_sample_ms,
-                                        value);
-}
-
-int pmw3610_set_rest2_sample_ms(const struct device *dev, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-    return pmw3610_set_sample_ms_common(dev, PMW3610_REG_REST2_RATE, &data->runtime.rest2_sample_ms,
-                                        value);
-}
-
-int pmw3610_set_rest3_sample_ms(const struct device *dev, uint32_t value) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-    return pmw3610_set_sample_ms_common(dev, PMW3610_REG_REST3_RATE, &data->runtime.rest3_sample_ms,
-                                        value);
-}
-
-int pmw3610_set_axis_flags(const struct device *dev, bool swap_xy, bool invert_x, bool invert_y) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->runtime.swap_xy = swap_xy;
-    data->runtime.invert_x = invert_x;
-    data->runtime.invert_y = invert_y;
-    k_mutex_unlock(&data->lock);
-    return 0;
-}
-
-int pmw3610_set_force_awake(const struct device *dev, bool enabled) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    /* Reflect current keyboard activity state: force-awake only takes
-     * effect while ZMK considers the keyboard active (matches
-     * on_activity_state()'s existing behavior; this is not itself an
-     * activity-state change, just an immediate re-application of it). */
-    bool active = zmk_activity_get_state() == ZMK_ACTIVITY_ACTIVE;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->runtime.force_awake = enabled;
-    int err = data->ready ? pmw3610_set_performance(dev, enabled, active) : 0;
-    k_mutex_unlock(&data->lock);
-    return err;
-}
-
-int pmw3610_set_smart_algorithm(const struct device *dev, bool enabled) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->runtime.smart_algorithm = enabled;
-    if (!enabled) {
-        data->sw_smart_flag = false;
-    }
-    k_mutex_unlock(&data->lock);
-    return 0;
-}
-
-int pmw3610_set_report_interval_min(const struct device *dev, uint32_t value_ms) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    if (value_ms > 1000) {
-        return -EINVAL;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->runtime.report_interval_min_ms = value_ms;
-    k_mutex_unlock(&data->lock);
-    return 0;
-}
-
-/* Recover normal navigation after a frame capture, which disturbs it (the
- * datasheet requires a reset to resume navigation): reset the async init
- * state machine to step 0 and (re)schedule the init work, exactly like
- * pmw3610_resume() does for the "not ready yet" case. Caller must hold
- * data->lock. */
-static void pmw3610_capture_frame_recover_locked(const struct device *dev) {
-    struct pixart_data *data = dev->data;
-
-    data->ready = false;
-    data->async_init_step = 0;
-    data->async_init_retry_count = 0;
-    /* The capture procedure wrote PMW3610_REG_TEST_CLK (0x32) = 0x90, the
-     * same register the smart-algorithm logic tracks via sw_smart_flag
-     * (0x00/0x80 writes in pmw3610_report_data). The power-up reset in the
-     * re-init resets the sensor-side register, so the host-side flag must
-     * be reset too or the smart-algorithm logic would skip its next 0x80
-     * write. (pmw3610_init() seeds this flag, but re-init paths do not go
-     * through pmw3610_init().) */
-    data->sw_smart_flag = false;
-    k_work_schedule(&data->init_work, K_MSEC(async_init_delay[data->async_init_step]));
-}
-
-/* Poll `reg` every PMW3610_FRAME_CAPTURE_POLL_MS until (value & mask) != 0,
- * up to a time budget of `max_retries` datasheet wait units
- * (PMW3610_FRAME_CAPTURE_WAIT_MS = 10ms each) and the wall-clock `deadline`
- * (whichever is hit first). The datasheet phrases the wait as "wait for
- * 10ms and verify again"; polling finer than 10ms is harmless (just more
- * SPI reads) and matters for throughput: the pixel-ready bit updates once
- * per sensor frame (< 10ms in forced run mode), so 10ms sleep quantization
- * would cost ~10ms/pixel (~4.8s per full frame, measured), while 1ms
- * polling tracks the actual frame period. Returns 0 when the bit is set,
- * -ETIMEDOUT when the budget/deadline is exhausted, or a negative SPI
- * errno. */
-static int pmw3610_capture_wait_bit(const struct device *dev, uint8_t reg, uint8_t mask,
-                                    uint16_t max_retries, int64_t deadline) {
-    int64_t budget_end = k_uptime_get() + (int64_t)max_retries * PMW3610_FRAME_CAPTURE_WAIT_MS;
-    for (;;) {
-        uint8_t value;
-        int err = pmw3610_read_reg(dev, reg, &value);
-        if (err) {
-            return err;
-        }
-        if (value & mask) {
-            return 0;
-        }
-        int64_t now = k_uptime_get();
-        if (now >= budget_end || now >= deadline) {
-            return -ETIMEDOUT;
-        }
-        k_sleep(K_MSEC(PMW3610_FRAME_CAPTURE_POLL_MS));
-    }
-}
-
-/* Force run mode and confirm it landed -- the "once per session" setup
- * pmw3610_frame_capture_begin() does before any frame is captured. Extracted
- * unchanged (same registers/logic) from the pre-Phase-G monolithic
- * pmw3610_capture_frame(), just no longer repeated per frame.
- *
- * Force run mode for the duration of the capture: the OBSERVATION1 bits
- * used as the per-pixel ready handshake are "set every frame" (datasheet),
- * so the pixel cadence is the sensor's frame rate. A stationary sensor
- * downshifts to Rest3 (~500ms/frame -- measured ~433ms/pixel during Phase D
- * hardware validation, i.e. ~4 minutes for a full 484-pixel frame). Setting
- * PERFORMANCE bits[7:4] = 0xF (force awake, same write
- * pmw3610_set_performance() uses) keeps the sensor in Run mode; the
- * post-capture power-up reset restores the register.
- *
- * Confirm run mode before arming: the force-run write only manifests at the
- * next sensor frame boundary, which from Rest3 can be ~500ms away. Clear
- * OBSERVATION1 (any write clears its bits), then wait for the frame bits to
- * repopulate with the MODE bits (bits[7:6]) showing Run (00). Arming while
- * the sensor is still in a rest mode makes the per-pixel ready bit follow
- * the (much slower) rest frame cadence -- measured 30ms-budget misses in
- * Rest1 (40ms/frame) and full-startup timeouts from Rest2/3 during Phase D
- * hardware validation.
- *
- * Returns 0 on success, -ETIMEDOUT if the mode switch never landed within
- * `deadline`, or a negative SPI errno. */
-static int pmw3610_frame_capture_force_run_mode(const struct device *dev, int64_t deadline) {
-    uint8_t perf = 0;
-    int err = pmw3610_read_reg(dev, PMW3610_REG_PERFORMANCE, &perf);
-    if (!err) {
-        err = pmw3610_write(dev, PMW3610_REG_PERFORMANCE, (perf & 0x0F) | 0xF0);
-    }
-    if (err) {
-        LOG_ERR("Frame capture: force-run PERFORMANCE write failed (errno %d)", err);
-        return err;
-    }
-
-    err = pmw3610_write_reg(dev, PMW3610_REG_OBSERVATION, 0x00);
-    if (err) {
-        LOG_ERR("Frame capture: OBSERVATION1 clear failed (errno %d)", err);
-        return err;
-    }
-
-    int64_t run_budget_end = k_uptime_get() + (int64_t)PMW3610_FRAME_CAPTURE_STARTUP_WAIT_RETRIES *
-                                                  PMW3610_FRAME_CAPTURE_WAIT_MS;
-    for (;;) {
-        uint8_t obs = 0;
-        err = pmw3610_read_reg(dev, PMW3610_REG_OBSERVATION, &obs);
-        if (err) {
-            LOG_ERR("Frame capture: OBSERVATION1 read failed (errno %d)", err);
-            return err;
-        }
-        /* Frame bits repopulated + MODE bits (bits[7:6]) == 00 (Run). */
-        if ((obs & 0x0F) != 0 && (obs & 0xC0) == 0) {
-            return 0;
-        }
-        int64_t now = k_uptime_get();
-        if (now >= run_budget_end || now >= deadline) {
-            LOG_WRN("Frame capture: sensor did not reach run mode (0x2D=0x%02x)", obs);
-            return -ETIMEDOUT;
-        }
-        k_sleep(K_MSEC(PMW3610_FRAME_CAPTURE_POLL_MS));
-    }
-}
-
-int pmw3610_frame_capture_begin(const struct device *dev,
-                                const struct pmw3610_frame_capture_params *params) {
-    ARG_UNUSED(params); /* reserved for future per-session tuning */
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    if (!data->ready) {
-        k_mutex_unlock(&data->lock);
-        return -EBUSY;
-    }
-    data->capture_active = true;
-    k_mutex_unlock(&data->lock);
-
-    /* Disable the motion IRQ outside the lock (matches pmw3610_set_interrupt
-     * usage elsewhere in this file, which does not require data->lock). */
-    pmw3610_set_interrupt(dev, false);
-
-    int64_t deadline = k_uptime_get() + PMW3610_FRAME_CAPTURE_TIMEOUT_MS;
-    int err = pmw3610_frame_capture_force_run_mode(dev, deadline);
-    if (err) {
-        /* Leave the sensor/driver in a navigable state rather than stuck
-         * with the IRQ disabled and no session to end() -- same cleanup
-         * pmw3610_frame_capture_end() does. */
-        LOG_WRN("Frame capture: begin() failed (errno %d), reverting", err);
-        k_mutex_lock(&data->lock, K_FOREVER);
-        pmw3610_capture_frame_recover_locked(dev);
-        data->capture_active = false;
-        data->capture_mode_active = false;
-        k_mutex_unlock(&data->lock);
-        return err;
-    }
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    data->capture_mode_active = true;
-    k_mutex_unlock(&data->lock);
-    return 0;
-}
-
-/* Single-helper "arm" for the burst FRAME_GRAB read, re-run every frame
- * (matching the Arduino reference sketch -- see DESIGN.md Phase G.2's open
- * "arm-once vs re-arm" experiment for hardware validation to settle
- * later). DESIGN.md Phase G.1 steps 1-4; caller holds data->lock.
- * `post_arm_wait_ms` is the fresh-frame-latch wait (see the macro). */
-static int pmw3610_frame_capture_arm_burst(const struct device *dev, uint16_t post_arm_wait_ms) {
-    int err =
-        pmw3610_write_reg(dev, PMW3610_REG_PERFORMANCE, PMW3610_FRAME_GRAB_PERFORMANCE_FORCE_RUN);
-    if (err) {
-        LOG_ERR("Frame capture (burst): PERFORMANCE force-run write failed (errno %d)", err);
-        return err;
-    }
-
-    err = pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
-    if (err) {
-        LOG_ERR("Frame capture (burst): SPI clock-on request failed (errno %d)", err);
-        return err;
-    }
-    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
-
-    err = pmw3610_write_reg(dev, PMW3610_REG_TEST_CLK, PMW3610_TEST_CLK_BURST_ON);
-    if (err) {
-        LOG_ERR("Frame capture (burst): test clock write failed (errno %d)", err);
-        return err;
-    }
-
-    err = pmw3610_write_reg(dev, PMW3610_REG_FRAME_GRAB, PMW3610_FRAME_GRAB_ENABLE);
-    if (err) {
-        LOG_ERR("Frame capture (burst): FG_EN write failed (errno %d)", err);
-        return err;
-    }
-
-    k_sleep(K_MSEC(post_arm_wait_ms));
-    return 0;
-}
-
-/* 3-wire fallback: the unchanged, official datasheet Pixel_Grab procedure
- * (steps 1-11) -- byte-for-byte the pre-Phase-G implementation, just
- * factored out of the monolithic function. Do not alter this sequence (see
- * DESIGN.md Phase G scope notes: the 3-wire path is a correctness fallback,
- * not a performance target). Caller holds data->lock.
- *
- * Fills result->complete and returns the collected pixel count via
- * *collected_out; returns 0 on success (including an early-aborted partial
- * capture, signaled by -ETIMEDOUT), or a negative SPI errno. */
-static int pmw3610_frame_capture_read_pixel_grab_locked(const struct device *dev, uint8_t *buf,
-                                                        uint16_t pixel_count, uint16_t wait_retries,
-                                                        int64_t deadline,
-                                                        struct pmw3610_frame_capture_result *result,
-                                                        uint16_t *collected_out) {
-    uint16_t collected = 0;
-
-    /* Datasheet (R2.4) Pixel_Grab procedure, steps 1-7: arm the pixel
-     * grabber. Raw pmw3610_write_reg() on purpose -- the sequence manages
-     * the 0x41 SPI clock request itself (steps 1 and 5), so the
-     * pmw3610_write() clk-on/off wrapper must NOT be used here. */
-    static const uint8_t arm_seq[][2] = {
-        {PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE},     // 1) 0x41 = 0xBA
-        {PMW3610_REG_SPI_PAGE0, 0xFF},                                  // 2) 0x7F = 0xFF (page 1)
-        {PMW3610_REG_PIXEL_GRAB_MAGIC, PMW3610_PIXEL_GRAB_MAGIC_VALUE}, // 3) 0xB4 = 0xD7
-        {PMW3610_REG_SPI_PAGE0, 0x00},                                  // 4) 0x7F = 0x00 (page 0)
-        {PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE},    // 5) 0x41 = 0xB5
-        {PMW3610_REG_TEST_CLK, PMW3610_TEST_CLK_ON},                    // 6) 0x32 = 0x90
-        {PMW3610_REG_PIXEL_GRAB, PMW3610_PIXEL_GRAB_ARM},               // 7) 0x35 = 0x01
-    };
-
-    int err = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(arm_seq); i++) {
-        err = pmw3610_write_reg(dev, arm_seq[i][0], arm_seq[i][1]);
-        if (err) {
-            LOG_ERR("Frame capture: arm step %u (reg 0x%02x) failed (errno %d)", (unsigned int)i,
-                    arm_seq[i][0], err);
-            goto pixel_grab_done;
-        }
-    }
-
-    /* Step 8: wait for PRBS_TEST_CTL (0x47) bit1 (pixel grab running).
-     * Startup budget: the sensor may still be waking from a rest mode
-     * (see PMW3610_FRAME_CAPTURE_STARTUP_WAIT_RETRIES). */
-    err = pmw3610_capture_wait_bit(dev, PMW3610_REG_PRBS_TEST_CTL, PMW3610_PRBS_READY_BIT,
-                                   PMW3610_FRAME_CAPTURE_STARTUP_WAIT_RETRIES, deadline);
-    if (err) {
-        LOG_WRN("Frame capture: PRBS ready (0x47 bit1) not set (errno %d)", err);
-        goto pixel_grab_done;
-    }
-
-    /* Steps 9-11, repeated per pixel: wait for OBSERVATION1 (0x2D) bit2,
-     * read PIXEL_GRAB (0x35), write OBSERVATION1 = 0x01 to advance. The
-     * first pixel also gets the startup budget (the frame that reflects
-     * run mode may not have happened yet); subsequent pixels arrive at
-     * run-mode frame rate and use the per-pixel budget. */
-    for (uint16_t i = 0; i < pixel_count; i++) {
-        uint16_t budget =
-            (i == 0) ? MAX(wait_retries, PMW3610_FRAME_CAPTURE_STARTUP_WAIT_RETRIES) : wait_retries;
-        err = pmw3610_capture_wait_bit(dev, PMW3610_REG_OBSERVATION,
-                                       PMW3610_OBSERVATION1_PIXEL_RDY_BIT, budget, deadline);
-        if (err) {
-            LOG_WRN("Frame capture: pixel %u not ready (0x2D bit2, errno %d), aborting with %u "
-                    "pixel(s) collected",
-                    i, err, collected);
-            goto pixel_grab_done;
-        }
-
-        uint8_t value;
-        err = pmw3610_read_reg(dev, PMW3610_REG_PIXEL_GRAB, &value);
-        if (err) {
-            LOG_ERR("Frame capture: PIXEL_GRAB read failed (errno %d) after %u pixel(s)", err,
-                    collected);
-            goto pixel_grab_done;
-        }
-        /* Store the raw byte (bit7 = PG_Valid kept) -- the host masks
-         * bits[6:0] and can inspect bit7 for capture quality. */
-        buf[collected++] = value;
-
-        err = pmw3610_write_reg(dev, PMW3610_REG_OBSERVATION, PMW3610_PIXEL_GRAB_ARM);
-        if (err) {
-            LOG_ERR("Frame capture: OBSERVATION1 advance write failed (errno %d) after %u "
-                    "pixel(s)",
-                    err, collected);
-            goto pixel_grab_done;
-        }
-    }
-
-    /* Step 12: PRBS_TEST_CTL (0x47) bit0 indicates all 484 pixels were
-     * read successfully. Informational -- a partial-frame request (< 484
-     * pixels) legitimately leaves it clear. */
-    {
-        uint8_t value;
-        int status_err = pmw3610_read_reg(dev, PMW3610_REG_PRBS_TEST_CTL, &value);
-        if (status_err) {
-            LOG_WRN("Frame capture: completion status read failed (errno %d)", status_err);
-        } else {
-            result->complete = (value & PMW3610_PRBS_COMPLETE_BIT) != 0;
-        }
-    }
-
-pixel_grab_done:
-    *collected_out = collected;
-    return err;
-}
-
-int pmw3610_frame_capture_read(const struct device *dev,
-                               const struct pmw3610_frame_capture_params *params, uint8_t *buf,
-                               uint16_t buf_len, struct pmw3610_frame_capture_result *result) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    if (!buf || buf_len == 0 || !result) {
-        return -EINVAL;
-    }
-
-    const struct pixart_config *config = dev->config;
-    struct pixart_data *data = dev->data;
-
-    uint16_t pixel_count = PMW3610_FRAME_CAPTURE_DEFAULT_PIXEL_COUNT;
-    uint16_t wait_retries = PMW3610_FRAME_CAPTURE_DEFAULT_WAIT_RETRIES;
-    if (params) {
-        if (params->pixel_count != 0) {
-            pixel_count = params->pixel_count;
-        }
-        if (params->max_invalid_retries != 0) {
-            wait_retries =
-                CLAMP(params->max_invalid_retries, 1, PMW3610_FRAME_CAPTURE_MAX_WAIT_RETRIES);
-        }
-    }
-    if (pixel_count > buf_len) {
-        pixel_count = buf_len;
-    }
-
-    *result = (struct pmw3610_frame_capture_result){0};
-
-    int64_t start = k_uptime_get();
-    int64_t deadline = start + PMW3610_FRAME_CAPTURE_TIMEOUT_MS;
-    uint16_t collected = 0;
-    int err;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-
-    if (!config->disable_burst_read) {
-        result->format = PMW3610_PIXEL_FORMAT_RAW8;
-        /* Burst mode has no per-pixel ready handshake, so max_invalid_retries
-         * (the per-pixel-wait knob for the PIXEL_GRAB path) is meaningless
-         * here and is reinterpreted as a post-arm-wait override in ms -- the
-         * primary fps/reliability knob (DESIGN.md G.6). 0 = driver default. */
-        uint16_t post_arm_wait_ms = PMW3610_FRAME_CAPTURE_BURST_POST_ARM_WAIT_MS;
-        if (params && params->max_invalid_retries != 0) {
-            post_arm_wait_ms = CLAMP(params->max_invalid_retries, 1,
-                                     PMW3610_FRAME_CAPTURE_BURST_POST_ARM_WAIT_MAX_MS);
-        }
-        err = pmw3610_frame_capture_arm_burst(dev, post_arm_wait_ms);
-        if (!err) {
-            err = pmw3610_burst_read_frame(dev, buf, pixel_count);
-            if (!err) {
-                /* The burst transaction is all-or-nothing -- unlike
-                 * PIXEL_GRAB there is no partial/early-abort concept, so
-                 * "complete" just tracks whether the burst SPI transaction
-                 * itself succeeded. */
-                collected = pixel_count;
-                result->complete = true;
-            } else {
-                LOG_ERR("Frame capture (burst): MOTION_BURST read failed (errno %d)", err);
-            }
-        }
-    } else {
-        result->format = PMW3610_PIXEL_FORMAT_PG7;
-        err = pmw3610_frame_capture_read_pixel_grab_locked(dev, buf, pixel_count, wait_retries,
-                                                           deadline, result, &collected);
-    }
-
-    result->pixel_count = collected;
-    result->duration_ms = (uint32_t)(k_uptime_get() - start);
-    LOG_INF("Frame capture: %u pixel(s) in %u ms, complete=%d, format=%d, err=%d", collected,
-            result->duration_ms, result->complete, result->format, err);
-
-    k_mutex_unlock(&data->lock);
-
-    if (err && err != -ETIMEDOUT) {
-        return err;
-    }
-    /* -ETIMEDOUT with some pixels collected is reported as a partial
-     * success (result->pixel_count < requested, complete=false); with zero
-     * pixels it still returns 0 so the caller can inspect the (empty)
-     * result -- mirrors the previous abort-early behavior. */
-    return 0;
-}
-
-int pmw3610_frame_capture_end(const struct device *dev) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    struct pixart_data *data = dev->data;
-
-    k_mutex_lock(&data->lock, K_FOREVER);
-    pmw3610_capture_frame_recover_locked(dev);
-    data->capture_active = false;
-    data->capture_mode_active = false;
-    k_mutex_unlock(&data->lock);
-
-    /* IRQ is re-enabled once async init reaches ASYNC_INIT_STEP_COUNT (see
-     * pmw3610_async_init()), matching pmw3610_resume()'s not-ready path. */
-    return 0;
-}
-
-int pmw3610_capture_frame(const struct device *dev,
-                          const struct pmw3610_frame_capture_params *params, uint8_t *buf,
-                          uint16_t buf_len, struct pmw3610_frame_capture_result *result) {
-    if (!dev) {
-        return -ENODEV;
-    }
-    if (!buf || buf_len == 0 || !result) {
-        return -EINVAL;
-    }
-
-    *result = (struct pmw3610_frame_capture_result){0};
-
-    int64_t start = k_uptime_get();
-    int err = pmw3610_frame_capture_begin(dev, params);
-    if (err == -EBUSY) {
-        /* Matches the pre-Phase-G contract: not-ready is reported before
-         * any partial result/duration is computed. */
-        return err;
-    }
-    if (err) {
-        /* begin() already reverted (recover + capture_active/
-         * capture_mode_active cleared) on this path. */
-        result->duration_ms = (uint32_t)(k_uptime_get() - start);
-        if (err == -ETIMEDOUT) {
-            /* Matches the pre-Phase-G contract: a run-mode-confirm timeout
-             * is reported as a successful call with an empty result, not a
-             * hard error. */
-            return 0;
-        }
-        return err;
-    }
-
-    err = pmw3610_frame_capture_read(dev, params, buf, buf_len, result);
-    /* read() set duration_ms to just its own elapsed time; overwrite with
-     * the total begin()+read() elapsed time (still excluding end()'s
-     * reset, same as the pre-Phase-G contract, which measured up to the
-     * completion check and not the recovery that follows it). */
-    result->duration_ms = (uint32_t)(k_uptime_get() - start);
-    /* Always end the session on the way out (mirrors the pre-Phase-G
-     * "always recover" behavior), regardless of read()'s outcome -- a
-     * one-shot capture always resets afterwards. */
-    pmw3610_frame_capture_end(dev);
-
-    return err;
+    return sensor_call(dev, apply_cpi, &cpi);
 }
