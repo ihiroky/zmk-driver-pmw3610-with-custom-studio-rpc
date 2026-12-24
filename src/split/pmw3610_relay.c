@@ -602,10 +602,7 @@ static int pmw3610_split_relay_test_init(void) {
     printk("PASS: pmw3610_split_relay device_count=%u\n",
            (unsigned int)relay_resp.response.response_type.get_info.devices_count);
 
-    /* CaptureFrame is a supported (relayable) request kind (Phase F-d), but
-     * with zero local devices (native_sim) it errors out on device_index
-     * resolution -- still an ErrorResponse, just for a different underlying
-     * reason than an unsupported request kind (checked next). */
+    /* Older clients can still relay CaptureFrame and receive an explicit error. */
     relay_req.request.which_request_type = cormoran_pmw3610_Request_capture_frame_tag;
     relay_req.request.request_type.capture_frame.device_index = 0;
     ostream = pb_ostream_from_buffer(payload, sizeof(payload));
@@ -619,14 +616,16 @@ static int pmw3610_split_relay_test_init(void) {
         LOG_ERR("Split relay test: CaptureFrame exec failed: %d", ret);
         return ret;
     }
-    if (relay_resp.response.which_response_type != cormoran_pmw3610_Response_error_tag) {
-        LOG_ERR("Split relay test: expected an ErrorResponse (no local devices) for a relayed "
+    if (relay_resp.response.which_response_type != cormoran_pmw3610_Response_error_tag ||
+        strcmp(relay_resp.response.response_type.error.message, "Frame capture is unavailable") !=
+            0) {
+        LOG_ERR("Split relay test: expected a capture-unavailable error for relayed "
                 "CaptureFrame, got response type %d",
                 relay_resp.response.which_response_type);
         return -EINVAL;
     }
 
-    printk("PASS: pmw3610_split_relay_capture_frame_no_device\n");
+    printk("PASS: pmw3610_split_relay_capture_frame_disabled\n");
 
     /* Genuinely unsupported/malformed relayed request (no request_type set
      * at all): pmw3610_request_exec_handle() returns false, which must
