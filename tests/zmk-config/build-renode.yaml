@@ -28,3 +28,39 @@ include:
     snippets:
       - renode-console-uart
       - pmw3610-trackball
+
+  # RUN mode hold (tests/renode/pmw3610_run_hold_renode_test.py). The timeouts
+  # are shortened so the tests can wait for them.
+  - artifact: renode-force-awake
+    board: xiao_ble//zmk
+    shield: tester_xiao
+    cmake-args: >-
+      -DCONFIG_ZMK_IDLE_TIMEOUT=3000
+    snippets:
+      - renode-console-uart
+      - pmw3610-trackball
+      - pmw3610-force-awake
+
+  # Sleeps before it becomes idle, so sleep starts while RUN mode is held.
+  - artifact: renode-force-awake-sleep
+    board: xiao_ble//zmk
+    shield: tester_xiao
+    cmake-args: >-
+      -DCONFIG_ZMK_SLEEP=y
+      -DCONFIG_ZMK_IDLE_TIMEOUT=60000
+      -DCONFIG_ZMK_IDLE_SLEEP_TIMEOUT=5000
+    snippets:
+      - renode-console-uart
+      - pmw3610-trackball
+      - pmw3610-force-awake
+
+  - artifact: renode-usb-hold
+    board: xiao_ble//zmk
+    shield: tester_xiao
+    cmake-args: >-
+      -DCONFIG_PMW3610_RUN_HOLD_USB=y
+      -DCONFIG_ZMK_IDLE_TIMEOUT=3000
+    snippets:
+      - renode-console-uart
+      - renode-usb-power
+      - pmw3610-trackball

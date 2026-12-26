@@ -75,7 +75,7 @@ jobs:
         # Studio); see tests/zmk-config/build-renode.yaml. Writes build/renode/.
         run: >-
           west zmk-build tests/zmk-config
-          --build-yaml tests/zmk-config/build-renode.yaml -af renode
+          --build-yaml tests/zmk-config/build-renode.yaml
       # zmk-west-commands' composite action wraps the Renode cache + install
       # and the `west zmk-renode-test` run (it does not build -- that's the
       # step above). Default `ble` host-link with no host-elf degrades to a

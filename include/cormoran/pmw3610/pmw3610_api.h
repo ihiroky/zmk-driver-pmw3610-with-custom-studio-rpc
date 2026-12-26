@@ -126,6 +126,13 @@ int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_
  */
 int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi);
 
+/** @brief Hold the sensor in RUN mode while the keyboard is active.
+ *
+ * Follows the same rules as pmw3610_set_cpi_runtime(). The hold ends when ZMK
+ * becomes idle (CONFIG_ZMK_IDLE_TIMEOUT).
+ */
+int pmw3610_set_force_awake(const struct device *dev, bool enabled);
+
 /*
  * Runtime setters for the power-saving timings and the report interval, all in
  * milliseconds. They follow the same rules as pmw3610_set_cpi_runtime().

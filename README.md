@@ -99,11 +99,28 @@ Studio. Each sensor has its own `cormoran__pmw3610/<name>@<settings-id>` keys:
 | `rest1_sample_ms` | 10 – 2550 | `CONFIG_PMW3610_REST1_SAMPLE_TIME_MS` |
 | `rest2_sample_ms` | 10 – 2550 | `CONFIG_PMW3610_REST2_SAMPLE_TIME_MS` |
 | `rest3_sample_ms` | 10 – 2550 | `CONFIG_PMW3610_REST3_SAMPLE_TIME_MS` |
+| `force_awake` | on / off | `force-awake` devicetree property (off) |
 
 The sensor's real `rest1`/`rest2` downshift limits follow the current sample
 time. A value outside them is clamped, and `GetInfo` reports the value in use.
 
 Use Kconfig and devicetree for axis orientation and the other sensor options.
+
+### Keeping the sensor in RUN mode
+
+The sensor saves power by leaving RUN mode when the ball stops, which can
+delay the next movement. Two options, both off by default, hold it in RUN mode:
+
+- `force_awake` holds it while the keyboard is active, that is, until
+  `CONFIG_ZMK_IDLE_TIMEOUT` (30 seconds by default) after the last key press,
+  key release or ball movement. This uses noticeably more battery.
+- `CONFIG_PMW3610_RUN_HOLD_USB=y` holds it while the controller has USB power,
+  even when the keyboard is idle. ZMK does not enter deep sleep on USB power.
+
+On a split keyboard, both use the key events and USB power of the half with the
+sensor. A split peripheral does not see key presses on the other half.
+The driver releases RUN mode before deep sleep, which can delay it by about a
+second.
 
 Sensor I/O runs on its own workqueue. If you use immediate logging
 (`CONFIG_LOG_MODE_IMMEDIATE`) or synchronous input mode, increase
@@ -269,7 +286,7 @@ needs.)
 ```bash
 # Build the emulation-only image (see tests/zmk-config/build-renode.yaml)
 west zmk-build tests/zmk-config \
-  --build-yaml tests/zmk-config/build-renode.yaml -af renode
+  --build-yaml tests/zmk-config/build-renode.yaml
 
 # Boot it against the simulated sensor and run the driver tests. Renode is
 # downloaded automatically on first use (portable tarball, cached under

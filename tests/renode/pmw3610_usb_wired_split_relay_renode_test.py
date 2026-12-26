@@ -39,6 +39,7 @@ unittest` auto-discovery -- it needs real firmware ELFs. SKIPs if not built.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import unittest
@@ -65,9 +66,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pmw3610_usb_wired_split_lib as splitlib  # noqa: E402
 
 PMW3610_PRODUCT_ID = 0x3E
-# Single custom subsystem on the central -> deterministic index 0 (see the
-# template's KNOWN_SUBSYSTEM_INDEX note).
-SUBSYSTEM_INDEX = 0
+PMW3610_SUBSYSTEM = "cormoran__pmw3610"
+SETTINGS_SUBSYSTEM = "cormoran_custom_settings"
 # GetInfo sentinel: "list every PMW3610 across the whole keyboard" -- answer the
 # central's own local devices synchronously AND broadcast to every peripheral,
 # each of which relays back a PeripheralResponse notification.
@@ -84,10 +84,21 @@ def _load_protos():
     studio_pb2 = rh.load_studio_pb2(studio_proto_dir)  # also puts out_dir on sys.path
     import custom_pb2  # noqa: E402  (compiled alongside studio_pb2)
 
+    settings_proto_dir = (
+        REPO_ROOT / "dependencies" / "zmk-feature-custom-settings" / "proto"
+    )
     out = rh.compile_protos(
-        [REPO_ROOT / "proto" / "cormoran" / "pmw3610" / "pmw3610.proto"],
+        [
+            REPO_ROOT / "proto" / "cormoran" / "pmw3610" / "pmw3610.proto",
+            settings_proto_dir
+            / "cormoran"
+            / "zmk"
+            / "custom_settings"
+            / "custom_settings.proto",
+        ],
         include_dirs=[
             REPO_ROOT / "proto",
+            settings_proto_dir,
             studio_proto_dir,
             REPO_ROOT
             / "dependencies"
@@ -100,8 +111,9 @@ def _load_protos():
     )
     sys.path.insert(0, str(out))
     from cormoran.pmw3610 import pmw3610_pb2  # noqa: E402
+    from cormoran.zmk.custom_settings import custom_settings_pb2  # noqa: E402
 
-    return studio_pb2, custom_pb2, pmw3610_pb2
+    return studio_pb2, custom_pb2, pmw3610_pb2, custom_settings_pb2
 
 
 class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
@@ -123,7 +135,12 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
         if not cls.renode:
             raise unittest.SkipTest("Renode not available")
 
-        cls.studio_pb2, cls.custom_pb2, cls.pmw3610_pb2 = _load_protos()
+        (
+            cls.studio_pb2,
+            cls.custom_pb2,
+            cls.pmw3610_pb2,
+            cls.settings_pb2,
+        ) = _load_protos()
 
         cls.session, cls.c_con, cls.rpc, cls.p_con = splitlib.boot(
             cls.renode,
@@ -136,6 +153,7 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
         # driver's init/motion DBG lines. Collect it in the background as we drive
         # the RPC.
         cls.p_buf = ""
+        cls.subsystems = {}
 
     @classmethod
     def tearDownClass(cls):
@@ -152,14 +170,39 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
                 pass
             cls.session.stop()
 
-    def _getinfo_request(self, source: int) -> bytes:
-        """Unframed zmk.Request{custom:{call:{subsystem_index, payload=pmw3610
-        Request{get_info{source}}}}} (RpcSocket.send() adds the SOF/ESC/EOF frame)."""
+    def _subsystem_index(self, identifier: str) -> int:
+        """The index depends on which custom subsystems the image includes."""
+        if not self.subsystems:
+            cust = self.custom_pb2.Request()
+            cust.list_custom_subsystems.SetInParent()
+            self.rpc.send(self._studio_request(cust))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not self.subsystems:
+                frame = self.rpc.read_frame(timeout=1.0)
+                if frame is None:
+                    continue
+                resp = self.studio_pb2.Response()
+                resp.ParseFromString(frame)
+                listed = resp.request_response.custom.list_custom_subsystems
+                self.subsystems.update(
+                    {info.identifier: info.index for info in listed.subsystems}
+                )
+        self.assertIn(identifier, self.subsystems)
+        return self.subsystems[identifier]
+
+    def _call(self, identifier: str, request) -> None:
+        cust = self.custom_pb2.Request()
+        cust.call.subsystem_index = self._subsystem_index(identifier)
+        cust.call.payload = request.SerializeToString()
+        self.rpc.send(self._studio_request(cust))
+
+    def _send_getinfo(self, source: int) -> None:
         pmw = self.pmw3610_pb2.Request()
         pmw.get_info.source = source
-        cust = self.custom_pb2.Request()
-        cust.call.subsystem_index = SUBSYSTEM_INDEX
-        cust.call.payload = pmw.SerializeToString()
+        self._call(PMW3610_SUBSYSTEM, pmw)
+
+    def _studio_request(self, cust) -> bytes:
+        """Unframed zmk.Request (RpcSocket.send() adds the SOF/ESC/EOF frame)."""
         req = self.studio_pb2.Request()
         req.request_id = 1
         req.custom.CopyFrom(cust)
@@ -183,8 +226,49 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
     def test_02_host_received_peripheral_pmw3610_via_relay(self):
         # Send GetInfo(source=ALL): the central relays to the peripheral and
         # forwards the answer back as a PeripheralResponse notification.
-        self.rpc.send(self._getinfo_request(PMW3610_SOURCE_ALL))
+        infos = self._peripheral_infos()
+        self.assertTrue(
+            any(d.product_id == PMW3610_PRODUCT_ID and d.ready for d in infos),
+            "relayed peripheral DeviceInfo did not show a ready PMW3610 "
+            f"(product_id 0x{PMW3610_PRODUCT_ID:02x}); got: "
+            + ", ".join(f"(pid=0x{d.product_id:02x},ready={d.ready})" for d in infos),
+        )
 
+    def test_03_force_awake_setting_reaches_peripheral(self):
+        """Changing the setting from the host forces and releases RUN mode."""
+        info = self._peripheral_infos()[0]
+        self.assertFalse(info.runtime_config.force_awake)
+        self.assertEqual(self._performance_register() & 0xF0, 0)
+
+        for enabled in (True, False):
+            request = self.settings_pb2.Request()
+            write = request.write_setting
+            write.setting.custom_subsystem_index = self._subsystem_index(
+                PMW3610_SUBSYSTEM
+            )
+            write.setting.key = f"force_awake@{info.settings_id}"
+            write.setting.source = 1
+            write.value.bool_value = enabled
+            self._call(SETTINGS_SUBSYSTEM, request)
+
+            expected = 0xF0 if enabled else 0
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if self._performance_register() & 0xF0 == expected:
+                    break
+                self._drain_peripheral()
+            self.assertEqual(self._performance_register() & 0xF0, expected)
+            info = self._peripheral_infos()[0]
+            self.assertEqual(info.runtime_config.force_awake, enabled)
+
+    def _performance_register(self) -> int:
+        call = "sysbus.spi0.trackball ReadRegister 0x11"
+        out = self.session.mon.execute(f'mach set "peripheral"; {call}')
+        out = re.sub(r"\x1b\[[0-9;]*m", "", out).replace(call, "")
+        return int(re.findall(r"0x[0-9a-fA-F]+", out)[-1], 0)
+
+    def _peripheral_infos(self):
+        self._send_getinfo(PMW3610_SOURCE_ALL)
         infos = []
         frames = []
         deadline = time.monotonic() + 30
@@ -202,12 +286,7 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
             f"({len(frames)} Studio frames seen; peripheral console tail:\n"
             f"{self.p_buf[-800:]})",
         )
-        self.assertTrue(
-            any(d.product_id == PMW3610_PRODUCT_ID and d.ready for d in infos),
-            "relayed peripheral DeviceInfo did not show a ready PMW3610 "
-            f"(product_id 0x{PMW3610_PRODUCT_ID:02x}); got: "
-            + ", ".join(f"(pid=0x{d.product_id:02x},ready={d.ready})" for d in infos),
-        )
+        return infos
 
     def _peripheral_device_infos(self, frames):
         """Decode every captured Studio frame and return the PMW3610 DeviceInfos
@@ -230,7 +309,7 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
             if note.WhichOneof("subsystem") != "custom":
                 continue
             cn = note.custom.custom_notification
-            if cn.subsystem_index != SUBSYSTEM_INDEX:
+            if cn.subsystem_index != self._subsystem_index(PMW3610_SUBSYSTEM):
                 continue
             pnote = self.pmw3610_pb2.Notification()
             try:

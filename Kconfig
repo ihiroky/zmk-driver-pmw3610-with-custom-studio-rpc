@@ -59,6 +59,14 @@ config PMW3610_SMART_ALGORITHM
     The algorithm is used to extend the tracking acrocss a wider range of surfaces
     such as graniles and tiles.
 
+config PMW3610_RUN_HOLD_USB
+  bool "Keep the PMW3610 in RUN mode while USB power is present"
+  depends on USB_DEVICE_STACK
+  help
+    Hold the sensor in RUN mode, regardless of keyboard activity, while the
+    controller it is connected to has USB power. The sensor returns to its
+    normal power-saving timings when USB power is removed.
+
 config PMW3610_RUN_DOWNSHIFT_TIME_MS
     int "PMW3610's default RUN mode downshift time"
     default 128

@@ -81,6 +81,7 @@ class WestCommandsTests(unittest.TestCase):
                     config=[
                         "CONFIG_PMW3610=y",
                         "CONFIG_PMW3610_WORKQUEUE_STACK_SIZE=1536",
+                        "# CONFIG_PMW3610_RUN_HOLD_USB is not set",
                         "CONFIG_INPUT=y",
                         "CONFIG_ZMK_POINTING=y",
                         "# CONFIG_ZMK_STUDIO is not set",
@@ -160,7 +161,8 @@ class WestCommandsTests(unittest.TestCase):
                         "pmw3610_rest2_sample_ms_0",
                         "pmw3610_rest3_sample_ms_0",
                         NotFound("pmw3610_cpi_2"),
-                        NotFound("pmw3610_setting_0_force_awake"),
+                        "pmw3610_force_awake_0",
+                        "pmw3610_force_awake_1",
                     ],
                 ),
                 # Split keyboard build coverage (DESIGN.md Phase F). Peripheral
