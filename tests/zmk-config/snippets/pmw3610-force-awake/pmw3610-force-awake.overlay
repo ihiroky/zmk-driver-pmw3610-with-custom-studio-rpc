@@ -1,0 +1,4 @@
+/* Combine with pmw3610-trackball. */
+&trackball {
+	force-awake;
+};

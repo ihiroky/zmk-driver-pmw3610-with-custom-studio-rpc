@@ -61,6 +61,12 @@ int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi) {
     return -ENODEV;
 }
 
+int pmw3610_set_force_awake(const struct device *dev, bool enabled) {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(enabled);
+    return -ENODEV;
+}
+
 int pmw3610_set_run_downshift_ms(const struct device *dev, uint32_t value) {
     ARG_UNUSED(dev);
     ARG_UNUSED(value);

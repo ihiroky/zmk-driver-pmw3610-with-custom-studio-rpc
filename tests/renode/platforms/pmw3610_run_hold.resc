@@ -1,0 +1,14 @@
+:name: XIAO nRF52840 + simulated PMW3610 (RUN mode hold tests)
+
+using sysbus
+
+include @platforms/PMW3610.cs
+include @platforms/NRF52840_GPIO_WithLatch.cs
+
+mach create "pmw3610"
+machine LoadPlatformDescription $platform
+
+emulation CreateServerSocketTerminal $console_port "console_term" false
+connector Connect sysbus.uart0 console_term
+
+sysbus LoadELF $bin

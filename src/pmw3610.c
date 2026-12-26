@@ -15,6 +15,10 @@
 #include <zmk/keymap.h>
 #include <zmk/activity.h>
 #include <zmk/events/activity_state_changed.h>
+#if IS_ENABLED(CONFIG_PMW3610_RUN_HOLD_USB)
+#include <zmk/events/usb_conn_state_changed.h>
+#include <zmk/usb.h>
+#endif
 #include "pmw3610.h"
 #include <cormoran/pmw3610/pmw3610_api.h>
 
@@ -341,33 +345,40 @@ static int pmw3610_write_timings(const struct device *dev) {
     return 0;
 }
 
-static int pmw3610_set_performance(const struct device *dev, bool force_awake, bool enabled) {
-    int err = 0;
+static bool pmw3610_run_hold_wanted(const struct pixart_data *data) {
+#if IS_ENABLED(CONFIG_PMW3610_RUN_HOLD_USB)
+    if (zmk_usb_is_powered()) {
+        return true;
+    }
+#endif
+    return atomic_get(&data->force_awake) && atomic_get(&data->active);
+}
 
-    if (force_awake) {
-        uint8_t value;
-        err = pmw3610_read_reg(dev, PMW3610_REG_PERFORMANCE, &value);
-        if (err) {
-            LOG_ERR("Can't read ref-performance %d", err);
-            return err;
-        }
-        LOG_INF("Get performance register (reg value 0x%x)", value);
-
-        uint8_t perf = value & 0x0F; // reset bit[3..0] to 0x0 (normal operation)
-        if (enabled) {
-            perf |= 0xF0; // set bit[3..0] to 0xF (force awake)
-        }
-        if (perf != value) {
-            err = pmw3610_write(dev, PMW3610_REG_PERFORMANCE, perf);
-            if (err) {
-                LOG_ERR("Can't write performance register %d", err);
-                return err;
-            }
-            LOG_INF("Set performance register (reg value 0x%x)", perf);
-        }
+/* Force RUN mode or release it. Called on the sensor queue with I/O claimed. */
+static int pmw3610_update_run_hold(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+    bool hold = pmw3610_run_hold_wanted(data);
+    if (hold == (bool)atomic_get(&data->run_held)) {
+        return 0;
     }
 
-    return err;
+    uint8_t value;
+    int err = pmw3610_read_reg(dev, PMW3610_REG_PERFORMANCE, &value);
+    if (err) {
+        LOG_ERR("Can't read performance register: %d", err);
+        return err;
+    }
+
+    /* Bits 7:4 are 0xF to force RUN mode and 0x0 for normal operation. */
+    value = (value & 0x0F) | (hold ? 0xF0 : 0x00);
+    err = pmw3610_write(dev, PMW3610_REG_PERFORMANCE, value);
+    if (err) {
+        LOG_ERR("Can't write performance register: %d", err);
+        return err;
+    }
+    LOG_INF("Set performance register (reg value 0x%x)", value);
+    atomic_set(&data->run_held, hold);
+    return 0;
 }
 
 static int pmw3610_set_interrupt(const struct device *dev, const bool en) {
@@ -431,8 +442,7 @@ static int pmw3610_async_init_configure(const struct device *dev) {
     }
 
     if (!err) {
-        const struct pixart_config *config = dev->config;
-        err = pmw3610_set_performance(dev, config->force_awake, atomic_get(&data->active));
+        err = pmw3610_update_run_hold(dev);
     }
 
     if (!err) {
@@ -661,6 +671,7 @@ static void pmw3610_restart_init(struct pixart_data *data) {
     data->dy = 0;
     data->last_smp_time = 0;
     data->last_rpt_time = 0;
+    atomic_clear(&data->run_held); /* The power-up reset releases RUN mode. */
     atomic_set(&data->io_state, SENSOR_IDLE);
     k_work_reschedule_for_queue(&sensor_queue, &data->init_work,
                                 K_MSEC(async_init_delay[ASYNC_INIT_STEP_POWER_UP]));
@@ -677,16 +688,7 @@ static int pmw3610_resume(const struct device *dev) {
     return 0;
 }
 
-static void pmw3610_activity_work(struct k_work *work) {
-    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, activity_work);
-    if (atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
-        if (atomic_get(&data->ready)) {
-            pmw3610_set_performance(data->dev, true, atomic_get(&data->active));
-        }
-        atomic_set(&data->io_state, SENSOR_IDLE);
-    }
-}
-
+static void pmw3610_run_hold_work(struct k_work *work);
 static void pmw3610_cpi_work(struct k_work *work);
 static void pmw3610_timing_work(struct k_work *work);
 
@@ -725,10 +727,11 @@ static int pmw3610_init(const struct device *dev) {
     atomic_set(&data->report_interval_min_ms, CONFIG_PMW3610_REPORT_INTERVAL_MIN);
     atomic_set(&data->io_state, SENSOR_SUSPENDED);
     atomic_set(&data->active, true);
+    atomic_set(&data->force_awake, config->force_awake);
 
     // init trigger handler work
     k_work_init(&data->trigger_work, pmw3610_work_callback);
-    k_work_init(&data->activity_work, pmw3610_activity_work);
+    k_work_init(&data->run_hold_work, pmw3610_run_hold_work);
     k_work_init(&data->cpi_work, pmw3610_cpi_work);
     k_work_init(&data->timing_work, pmw3610_timing_work);
 
@@ -766,7 +769,10 @@ static const struct sensor_driver_api pmw3610_driver_api = {
 
 static int pmw3610_suspend(const struct device *dev) {
     struct pixart_data *data = dev->data;
-    if (!atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_SUSPENDED)) {
+    /* The sensor stays powered in deep sleep, so never leave it in forced RUN
+     * mode. The event that ends the hold has already queued its release. */
+    if (atomic_get(&data->run_held) ||
+        !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_SUSPENDED)) {
         /* ZMK retries sleep on the next activity timer tick. */
         return -EBUSY;
     }
@@ -825,31 +831,29 @@ DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE)
 static const struct device *pmw3610_devs[] = {
     DT_FOREACH_STATUS_OKAY(cormoran_pmw3610, GET_PMW3610_DEV)};
 
-static int on_activity_state(const zmk_event_t *eh) {
-    struct zmk_activity_state_changed *state_ev = as_zmk_activity_state_changed(eh);
+static int pmw3610_run_hold_listener(const zmk_event_t *eh) {
+    const struct zmk_activity_state_changed *activity = as_zmk_activity_state_changed(eh);
 
-    if (!state_ev) {
-        LOG_WRN("NO EVENT, leaving early");
-        return 0;
-    }
-
-    bool enable = state_ev->state == ZMK_ACTIVITY_ACTIVE ? 1 : 0;
-    LOG_DBG("Change PMW3610 performance to %s", enable ? "active" : "inactive");
     for (size_t i = 0; i < ARRAY_SIZE(pmw3610_devs); i++) {
         const struct device *dev = pmw3610_devs[i];
         struct pixart_data *data = dev->data;
-        const struct pixart_config *config = dev->config;
-        if (config->force_awake && device_is_ready(dev)) {
-            atomic_set(&data->active, enable);
-            k_work_submit_to_queue(&sensor_queue, &data->activity_work);
+        if (!device_is_ready(dev)) {
+            continue;
         }
+        if (activity) {
+            atomic_set(&data->active, activity->state == ZMK_ACTIVITY_ACTIVE);
+        }
+        k_work_submit_to_queue(&sensor_queue, &data->run_hold_work);
     }
 
-    return 0;
+    return ZMK_EV_EVENT_BUBBLE;
 }
 
-ZMK_LISTENER(zmk_pmw3610_idle_sleeper, on_activity_state);
-ZMK_SUBSCRIPTION(zmk_pmw3610_idle_sleeper, zmk_activity_state_changed);
+ZMK_LISTENER(pmw3610_run_hold, pmw3610_run_hold_listener);
+ZMK_SUBSCRIPTION(pmw3610_run_hold, zmk_activity_state_changed);
+#if IS_ENABLED(CONFIG_PMW3610_RUN_HOLD_USB)
+ZMK_SUBSCRIPTION(pmw3610_run_hold, zmk_usb_conn_state_changed);
+#endif
 
 //////// Public API (see include/cormoran/pmw3610/pmw3610_api.h) //////////
 
@@ -966,14 +970,13 @@ int pmw3610_get_runtime_config(const struct device *dev, struct pmw3610_runtime_
         return -ENODEV;
     }
     struct pixart_data *data = dev->data;
-    const struct pixart_config *config = dev->config;
 
     *out = (struct pmw3610_runtime_config){
         .cpi = atomic_get(&data->applied_cpi),
         .swap_xy = IS_ENABLED(CONFIG_PMW3610_SWAP_XY),
         .invert_x = IS_ENABLED(CONFIG_PMW3610_INVERT_X),
         .invert_y = IS_ENABLED(CONFIG_PMW3610_INVERT_Y),
-        .force_awake = config->force_awake,
+        .force_awake = atomic_get(&data->force_awake),
         .smart_algorithm = IS_ENABLED(CONFIG_PMW3610_SMART_ALGORITHM),
         .run_downshift_ms = atomic_get(&data->applied_timing[PIXART_RUN_DOWNSHIFT]),
         .rest1_downshift_ms = atomic_get(&data->applied_timing[PIXART_REST1_DOWNSHIFT]),
@@ -1025,6 +1028,33 @@ int pmw3610_set_cpi_runtime(const struct device *dev, uint32_t cpi) {
     struct pixart_data *data = dev->data;
     atomic_set(&data->requested_cpi, cpi);
     int ret = k_work_submit_to_queue(&sensor_queue, &data->cpi_work);
+    return ret < 0 ? ret : 0;
+}
+
+static void pmw3610_run_hold_work(struct k_work *work) {
+    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, run_hold_work);
+
+    /* Init or resume will apply the latest state if the device is offline. */
+    if (!atomic_get(&data->ready) || !atomic_cas(&data->io_state, SENSOR_IDLE, SENSOR_BUSY)) {
+        return;
+    }
+    int ret = pmw3610_update_run_hold(data->dev);
+    if (ret) {
+        LOG_ERR("Failed to update RUN mode hold: %d, reinitializing", ret);
+        pmw3610_reinit_after_error(data);
+        return;
+    }
+    atomic_set(&data->io_state, SENSOR_IDLE);
+}
+
+int pmw3610_set_force_awake(const struct device *dev, bool enabled) {
+    if (!dev || !device_is_ready(dev)) {
+        return -ENODEV;
+    }
+
+    struct pixart_data *data = dev->data;
+    atomic_set(&data->force_awake, enabled);
+    int ret = k_work_submit_to_queue(&sensor_queue, &data->run_hold_work);
     return ret < 0 ? ret : 0;
 }
 

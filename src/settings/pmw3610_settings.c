@@ -47,13 +47,22 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define PMW3610_REST2_DOWNSHIFT_UNIT (128 * CONFIG_PMW3610_REST2_SAMPLE_TIME_MS)
 
 /* Defines pmw3610_<field>_<n>, whose key buffer is filled at boot. */
-#define PMW3610_DEFINE_SETTING(n, field, default_value, min, max)                                  \
+#define PMW3610_DEFINE_SETTING_TYPED(n, field, type, default_value, constraint)                    \
     static char field##_key_##n[PMW3610_KEY_SIZE];                                                 \
     ZMK_CUSTOM_SETTING_DEFINE(                                                                     \
-        pmw3610_##field##_##n, PMW3610_SETTINGS_SUBSYSTEM_ID, field##_key_##n,                     \
-        ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32, ZMK_CUSTOM_SETTING_VALUE_INT32(default_value),        \
-        ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC, ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,     \
-        ZMK_CUSTOM_SETTING_PERMISSION_SECURE, ZMK_CUSTOM_SETTING_RANGE_INT32(min, max));
+        pmw3610_##field##_##n, PMW3610_SETTINGS_SUBSYSTEM_ID, field##_key_##n, type,               \
+        default_value, ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,                              \
+        ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE, ZMK_CUSTOM_SETTING_PERMISSION_SECURE, constraint);
+
+#define PMW3610_DEFINE_SETTING(n, field, default_value, min, max)                                  \
+    PMW3610_DEFINE_SETTING_TYPED(n, field, ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32,                    \
+                                 ZMK_CUSTOM_SETTING_VALUE_INT32(default_value),                    \
+                                 ZMK_CUSTOM_SETTING_RANGE_INT32(min, max))
+
+#define PMW3610_DEFINE_BOOL_SETTING(n, field, default_value)                                       \
+    PMW3610_DEFINE_SETTING_TYPED(n, field, ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL,                     \
+                                 ZMK_CUSTOM_SETTING_VALUE_BOOL(default_value),                     \
+                                 ZMK_CUSTOM_SETTING_NO_CONSTRAINT)
 
 #define PMW3610_INIT_KEY(n, field) snprintf(field##_key_##n, PMW3610_KEY_SIZE, #field "@%s", id)
 
@@ -68,6 +77,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
     PMW3610_DEFINE_SETTING(n, rest2_sample_ms, CONFIG_PMW3610_REST2_SAMPLE_TIME_MS, 10, 2550)      \
     PMW3610_DEFINE_SETTING(n, rest3_sample_ms, CONFIG_PMW3610_REST3_SAMPLE_TIME_MS, 10, 2550)      \
     PMW3610_DEFINE_SETTING(n, report_interval_min_ms, CONFIG_PMW3610_REPORT_INTERVAL_MIN, 0, 1000) \
+    PMW3610_DEFINE_BOOL_SETTING(n, force_awake, DT_INST_PROP(n, force_awake))                      \
     static int init_setting_keys_##n(void) {                                                       \
         char id[PMW3610_SETTINGS_ID_BUF_SIZE];                                                     \
         pmw3610_settings_id_resolve(DT_INST_PROP_OR(n, settings_id, NULL),                         \
@@ -80,11 +90,16 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
         PMW3610_INIT_KEY(n, rest2_sample_ms);                                                      \
         PMW3610_INIT_KEY(n, rest3_sample_ms);                                                      \
         PMW3610_INIT_KEY(n, report_interval_min_ms);                                               \
+        PMW3610_INIT_KEY(n, force_awake);                                                          \
         return 0;                                                                                  \
     }                                                                                              \
     SYS_INIT(init_setting_keys_##n, POST_KERNEL, 0);
 
 DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE_SETTINGS)
+
+static int set_force_awake(const struct device *dev, uint32_t value) {
+    return pmw3610_set_force_awake(dev, value != 0);
+}
 
 static const struct {
     const char *field;
@@ -98,6 +113,7 @@ static const struct {
     {"rest2_sample_ms", pmw3610_set_rest2_sample_ms},
     {"rest3_sample_ms", pmw3610_set_rest3_sample_ms},
     {"report_interval_min_ms", pmw3610_set_report_interval_min},
+    {"force_awake", set_force_awake},
 };
 
 static void pmw3610_settings_apply_to_device(const struct device *dev, const char *changed_key) {
@@ -114,12 +130,14 @@ static void pmw3610_settings_apply_to_device(const struct device *dev, const cha
         }
 
         struct zmk_custom_setting_value value;
-        if (zmk_custom_setting_read_by_key(PMW3610_SETTINGS_SUBSYSTEM_ID, key, &value) == 0 &&
-            value.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32) {
-            int ret = pmw3610_setters[i].set(dev, value.int32_value);
-            if (ret < 0) {
-                LOG_ERR("Failed to apply %s: %d", key, ret);
-            }
+        if (zmk_custom_setting_read_by_key(PMW3610_SETTINGS_SUBSYSTEM_ID, key, &value) != 0) {
+            continue;
+        }
+        uint32_t raw =
+            value.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BOOL ? value.bool_value : value.int32_value;
+        int ret = pmw3610_setters[i].set(dev, raw);
+        if (ret < 0) {
+            LOG_ERR("Failed to apply %s: %d", key, ret);
         }
     }
 }

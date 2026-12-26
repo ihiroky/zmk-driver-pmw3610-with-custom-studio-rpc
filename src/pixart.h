@@ -37,10 +37,12 @@ struct pixart_data {
 
     struct gpio_callback irq_gpio_cb; // motion pin irq callback
     struct k_work trigger_work;
-    struct k_work activity_work;
+    struct k_work run_hold_work;
     struct k_work cpi_work;
     struct k_work timing_work;
-    atomic_t active;
+    atomic_t active;      /* Keyboard activity, used by force_awake. */
+    atomic_t force_awake; /* Hold RUN mode while the keyboard is active. */
+    atomic_t run_held;    /* RUN mode is currently forced on the sensor. */
 
     /* Only the sensor worker can claim SPI. PM can suspend an idle sensor
      * without waiting for the worker on the system workqueue. */

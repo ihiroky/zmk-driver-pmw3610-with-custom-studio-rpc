@@ -28,6 +28,11 @@ include:
   - artifact: usb-wired-central
     board: xiao_ble//zmk
     shield: pmw3610_usb_wired_split_left
+    cmake-args: >-
+      -DCONFIG_ZMK_CUSTOM_SETTINGS=y
+      -DCONFIG_ZMK_CUSTOM_SETTINGS_STUDIO_RPC=y
+      -DCONFIG_ZMK_STUDIO_RPC_RX_BUF_SIZE=128
+      -DCONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY=y
     snippets:
       - studio-rpc-usb-uart
       - pmw3610-split-rpc-relay
@@ -37,6 +42,8 @@ include:
   # via cmake-args rather than the pmw3610-trackball snippet, because that
   # snippet's overlay would re-define the sensor node + kscan/transform this
   # shield already provides (the sensor node lives in the right overlay).
+  # Settings are kept in RAM only because the peripheral platform has no flash
+  # controller model, and the keyboard stays active for the whole test.
   - artifact: usb-wired-peripheral
     board: xiao_ble//zmk
     shield: pmw3610_usb_wired_split_right
@@ -44,5 +51,10 @@ include:
       -DCONFIG_PMW3610=y
       -DCONFIG_INPUT=y
       -DCONFIG_ZMK_POINTING=y
+      -DCONFIG_ZMK_CUSTOM_SETTINGS=y
+      -DCONFIG_ZMK_CUSTOM_SETTINGS_SPLIT_RPC_RELAY=y
+      -DCONFIG_ZMK_PMW3610_CUSTOM_SETTINGS=y
+      -DCONFIG_SETTINGS_NONE=y
+      -DCONFIG_ZMK_IDLE_TIMEOUT=600000
     snippets:
       - pmw3610-split-rpc-relay
