@@ -83,6 +83,8 @@ message GetInfoResponse {
     uint32 relay_request_id = 2;
     // 0: the settings requests (GetSettings, Apply, Discard) are unavailable.
     // 1: they are available.
+    // Read it from the answer that has the device. A dongle without a sensor
+    // answers 0 for itself, and an old dongle drops the field when relaying.
     // Do not add more fields here. With two devices the relayed message is one
     // byte short of what the Rokibo firmware can relay.
     uint32 api_version = 3;
