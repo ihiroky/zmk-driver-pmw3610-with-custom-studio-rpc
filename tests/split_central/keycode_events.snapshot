@@ -1,0 +1,17 @@
+PASS: GetInfo reports the API version
+PASS: GetSettings returns the values and defaults
+PASS: Apply stores the given settings only
+PASS: the settings remain after loading them again
+PASS: Apply writes nothing if nothing changes
+PASS: Apply rejects an old revision
+PASS: Apply rejects a value or device that is not valid
+PASS: Apply checks a downshift time against the new sample time
+PASS: Apply refuses to store unsaved changes, and Discard drops them
+PASS: a failure on the first write changes nothing
+PASS: a failure on the last write restores the others
+PASS: the restored settings are also in storage
+PASS: Apply reports a failure to restore
+PASS: Apply returns to the defaults
+PASS: a request fails if the peripheral is not connected
+PASS: a request to another source fails
+PASS: a request to a connected peripheral is relayed

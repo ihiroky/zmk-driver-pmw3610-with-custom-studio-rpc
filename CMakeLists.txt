@@ -32,6 +32,8 @@ if(CONFIG_ZMK_PMW3610_PROTOBUF)
     # split peripheral -- with no Studio of its own -- also needs), so it does
     # not depend on either of those directly.
     target_sources(app PRIVATE src/studio/pmw3610_request_exec.c)
+    target_sources_ifdef(CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS app PRIVATE
+        src/studio/pmw3610_settings_exec.c)
 
     list(APPEND CMAKE_MODULE_PATH ${ZEPHYR_BASE}/modules/nanopb)
     include(nanopb)
@@ -49,6 +51,10 @@ if(CONFIG_ZMK_PMW3610_PROTOBUF)
     # app should depend on the generated proto files
     target_include_directories(app PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/proto)
     add_dependencies(app ${ZEPHYR_CURRENT_LIBRARY})
+endif()
+
+if(CONFIG_ZMK_PMW3610_SETTINGS_TEST)
+    target_sources(app PRIVATE src/test/pmw3610_settings_test.c)
 endif()
 
 if(CONFIG_ZMK_PMW3610_STUDIO_RPC)

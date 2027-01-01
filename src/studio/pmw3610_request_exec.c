@@ -10,6 +10,13 @@
 #include <cormoran/pmw3610/pmw3610_api.h>
 #include <cormoran/pmw3610/pmw3610_request_exec.h>
 
+#if IS_ENABLED(CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS)
+#include "pmw3610_settings_exec.h"
+#endif
+
+/* See GetInfoResponse.api_version. */
+#define API_VERSION 1
+
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -91,6 +98,10 @@ static void handle_get_info_request(const cormoran_pmw3610_GetInfoRequest *req,
         result.devices_count++;
     }
 
+    if (IS_ENABLED(CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS)) {
+        result.api_version = API_VERSION;
+    }
+
     resp->which_response_type = cormoran_pmw3610_Response_get_info_tag;
     resp->response_type.get_info = result;
 }
@@ -167,6 +178,16 @@ bool pmw3610_request_exec_handle(const cormoran_pmw3610_Request *req,
     case cormoran_pmw3610_Request_set_frame_stream_tag:
         set_error(resp, "Frame capture is unavailable");
         return true;
+    case cormoran_pmw3610_Request_get_settings_tag:
+    case cormoran_pmw3610_Request_apply_tag:
+    case cormoran_pmw3610_Request_discard_tag:
+#if IS_ENABLED(CONFIG_ZMK_PMW3610_CUSTOM_SETTINGS)
+        return pmw3610_settings_exec_handle(req, resp);
+#else
+        set_error(resp, "Settings are unavailable");
+        resp->response_type.error.code = cormoran_pmw3610_ErrorCode_ERROR_CODE_UNSUPPORTED;
+        return true;
+#endif
     default:
         return false;
     }
@@ -188,6 +209,12 @@ uint32_t pmw3610_request_get_source(const cormoran_pmw3610_Request *req) {
         return req->request_type.get_frame_chunk.source;
     case cormoran_pmw3610_Request_set_frame_stream_tag:
         return req->request_type.set_frame_stream.source;
+    case cormoran_pmw3610_Request_get_settings_tag:
+        return req->request_type.get_settings.source;
+    case cormoran_pmw3610_Request_apply_tag:
+        return req->request_type.apply.source;
+    case cormoran_pmw3610_Request_discard_tag:
+        return req->request_type.discard.source;
     default:
         return 0;
     }

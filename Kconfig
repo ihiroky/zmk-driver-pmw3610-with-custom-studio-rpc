@@ -207,6 +207,7 @@ config ZMK_PMW3610_PROTOBUF
 config ZMK_PMW3610_CUSTOM_SETTINGS
     bool "Enable PMW3610 runtime settings via zmk-feature-custom-settings"
     depends on ZMK_CUSTOM_SETTINGS
+    select CRC
     help
       Registers PMW3610 sensor parameters (cpi, downshift/sample times,
       axis flags, force-awake, smart algorithm, minimum report interval) as
@@ -215,3 +216,11 @@ config ZMK_PMW3610_CUSTOM_SETTINGS
       via the Zephyr settings subsystem. Works with zero PMW3610 devices
       present (e.g. native_sim), so it does not depend on CONFIG_PMW3610
       directly -- it just has nothing to apply the settings to.
+
+config ZMK_PMW3610_SETTINGS_TEST
+    bool "Test the PMW3610 settings requests at startup"
+    depends on ZMK_PMW3610_CUSTOM_SETTINGS && ZMK_PMW3610_PROTOBUF && SETTINGS_CUSTOM
+    help
+      Test only. Calls GetSettings, Apply and Discard once custom settings are
+      loaded and logs the results. Settings are kept in RAM, and storing them
+      can fail. On a split central, also tests requests to a peripheral.

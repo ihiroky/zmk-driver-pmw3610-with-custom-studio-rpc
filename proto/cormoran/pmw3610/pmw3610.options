@@ -18,3 +18,4 @@ cormoran.pmw3610.GetInfoResponse.devices      max_count:2
 cormoran.pmw3610.DeviceInfo.settings_id       max_size:9
 cormoran.pmw3610.GetFrameChunkResponse.data    max_size:128
 cormoran.pmw3610.FrameStreamChunk.data         max_size:128
+cormoran.pmw3610.SettingsState.settings_id    max_size:9

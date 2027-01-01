@@ -106,6 +106,18 @@ time. A value outside them is clamped, and `GetInfo` reports the value in use.
 
 Use Kconfig and devicetree for axis orientation and the other sensor options.
 
+Clients can change these settings with one request instead of writing each one
+through the custom settings RPC:
+
+- `GetSettings` returns the stored values, the defaults and a `revision`.
+- `Apply` stores all of the given settings or none of them, and returns the new
+  state. It rejects a downshift time that does not fit the sample time.
+- `Discard` drops changes that another client did not save.
+
+They are available if `GetInfoResponse.api_version` is 1 or later. Success means
+that the half with the sensor stored the values. The sensor uses them shortly
+after, or when it wakes up.
+
 ### Keeping the sensor in RUN mode
 
 The sensor saves power by leaving RUN mode when the ball stops, which can
@@ -143,6 +155,9 @@ targets local devices, `1` the first peripheral. Since relaying is
 inherently asynchronous, a relayed request's RPC call returns immediately
 with a `DeferredResponse{request_id}`; the real answer arrives later as a
 `PeripheralResponse{source, request_id, response}` Studio notification.
+If that peripheral is not connected, the call returns
+`ERROR_CODE_PERIPHERAL_UNAVAILABLE` and nothing is sent. Wait for an answer
+before sending the next request, as a peripheral only holds one.
 
 ```jsonc
 // GetInfo targeting the first split peripheral's own devices
