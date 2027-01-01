@@ -15,6 +15,7 @@
 
 #include <cormoran/zmk/custom_settings.h>
 #include <cormoran/pmw3610/pmw3610_api.h>
+#include <cormoran/pmw3610/pmw3610_settings.h>
 #include <cormoran/pmw3610/pmw3610_settings_id.h>
 
 #include <zmk/event_manager.h>
@@ -96,6 +97,27 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
     SYS_INIT(init_setting_keys_##n, POST_KERNEL, 0);
 
 DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE_SETTINGS)
+
+#define PMW3610_SETTINGS_ENTRY(n)                                                                  \
+    {                                                                                              \
+        [PMW3610_SETTING_CPI] = &pmw3610_cpi_##n,                                                  \
+        [PMW3610_SETTING_REPORT_INTERVAL_MIN] = &pmw3610_report_interval_min_ms_##n,               \
+        [PMW3610_SETTING_RUN_DOWNSHIFT] = &pmw3610_run_downshift_ms_##n,                           \
+        [PMW3610_SETTING_REST1_DOWNSHIFT] = &pmw3610_rest1_downshift_ms_##n,                       \
+        [PMW3610_SETTING_REST2_DOWNSHIFT] = &pmw3610_rest2_downshift_ms_##n,                       \
+        [PMW3610_SETTING_REST1_SAMPLE] = &pmw3610_rest1_sample_ms_##n,                             \
+        [PMW3610_SETTING_REST2_SAMPLE] = &pmw3610_rest2_sample_ms_##n,                             \
+        [PMW3610_SETTING_REST3_SAMPLE] = &pmw3610_rest3_sample_ms_##n,                             \
+        [PMW3610_SETTING_FORCE_AWAKE] = &pmw3610_force_awake_##n,                                  \
+    },
+
+/* The same order as pmw3610_get_device(). */
+static const struct zmk_custom_setting *const device_settings[][PMW3610_SETTING_COUNT] = {
+    DT_INST_FOREACH_STATUS_OKAY(PMW3610_SETTINGS_ENTRY)};
+
+const struct zmk_custom_setting *const *pmw3610_settings_get(size_t index) {
+    return index < ARRAY_SIZE(device_settings) ? device_settings[index] : NULL;
+}
 
 static int set_force_awake(const struct device *dev, uint32_t value) {
     return pmw3610_set_force_awake(dev, value != 0);

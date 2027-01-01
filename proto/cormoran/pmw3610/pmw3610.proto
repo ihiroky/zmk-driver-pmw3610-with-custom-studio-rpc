@@ -78,8 +78,16 @@ message GetInfoResponse {
     // further peripheral answers (as PeripheralResponse notifications)
     // will carry, so the caller can correlate them to this call. 0 means
     // no broadcast was made (a plain local/single-peripheral GetInfo, or
-    // relaying is unavailable) -- devices above is the complete answer.
+    // relaying is unavailable, or no peripheral is connected) -- devices
+    // above is the complete answer.
     uint32 relay_request_id = 2;
+    // 0: the settings requests (GetSettings, Apply, Discard) are unavailable.
+    // 1: they are available.
+    // Read it from the answer that has the device. A dongle without a sensor
+    // answers 0 for itself, and an old dongle drops the field when relaying.
+    // Do not add more fields here. With two devices the relayed message is one
+    // byte short of what the Rokibo firmware can relay.
+    uint32 api_version = 3;
 }
 
 message ReadDiagnosticsRequest {
@@ -219,6 +227,61 @@ message SetFrameStreamResponse {
     bool streaming = 1;
 }
 
+// The stored settings of a device. In a request, omitted fields stay as they are.
+message SensorSettings {
+    // 200 to 3200 in steps of 200.
+    optional uint32 cpi = 1;
+    optional uint32 report_interval_min_ms = 2;
+    optional uint32 run_downshift_ms = 3;
+    // 16 to 4080 times rest1_sample_ms.
+    optional uint32 rest1_downshift_ms = 4;
+    // 128 to 32640 times rest2_sample_ms.
+    optional uint32 rest2_downshift_ms = 5;
+    // The sample times are in steps of 10.
+    optional uint32 rest1_sample_ms = 6;
+    optional uint32 rest2_sample_ms = 7;
+    optional uint32 rest3_sample_ms = 8;
+    optional bool force_awake = 9;
+}
+
+// Answers GetSettings, Apply and Discard. These are the stored settings. The
+// sensor follows shortly after, or when it wakes up. GetInfo reports the
+// values in use.
+message SettingsState {
+    uint32 device_index = 1;
+    string settings_id = 2;
+    SensorSettings values = 3;
+    SensorSettings defaults = 4;
+    // A client changed a setting without saving it.
+    bool unsaved = 5;
+    // Calculated from the values. Only compare it for equality.
+    uint32 revision = 6;
+}
+
+message GetSettingsRequest {
+    // See GetInfoRequest.source.
+    uint32 source = 1;
+    uint32 device_index = 2;
+}
+
+// Stores all of the given settings or none of them. The answer is the new
+// state, so there is no need to read it back.
+message ApplyRequest {
+    // See GetInfoRequest.source.
+    uint32 source = 1;
+    uint32 device_index = 2;
+    // If given, fail with ERROR_CODE_CONFLICT unless this is the current revision.
+    optional uint32 expected_revision = 3;
+    SensorSettings values = 4;
+}
+
+// Returns to the stored settings.
+message DiscardRequest {
+    // See GetInfoRequest.source.
+    uint32 source = 1;
+    uint32 device_index = 2;
+}
+
 message Request {
     oneof request_type {
         GetInfoRequest get_info = 1;
@@ -228,10 +291,33 @@ message Request {
         CaptureFrameRequest capture_frame = 5;
         GetFrameChunkRequest get_frame_chunk = 6;
         SetFrameStreamRequest set_frame_stream = 7;
+        GetSettingsRequest get_settings = 8;
+        ApplyRequest apply = 9;
+        DiscardRequest discard = 10;
     }
 }
 
-message ErrorResponse { string message = 1; }
+// The numbers are shared with the other Rokibo subsystems.
+enum ErrorCode {
+    ERROR_CODE_UNSPECIFIED = 0;
+    ERROR_CODE_LOCKED = 1;
+    ERROR_CODE_INVALID_ARGUMENT = 2;
+    ERROR_CODE_CONFLICT = 3;
+    ERROR_CODE_UNSAVED_CHANGES = 4;
+    ERROR_CODE_UNSUPPORTED = 5;
+    // Nothing changed.
+    ERROR_CODE_STORAGE_FAILED = 6;
+    // Some of the settings may have changed.
+    ERROR_CODE_STATE_UNKNOWN = 7;
+    // The request was not sent to the peripheral.
+    ERROR_CODE_PERIPHERAL_UNAVAILABLE = 8;
+}
+
+message ErrorResponse {
+    // For logs.
+    string message = 1;
+    ErrorCode code = 2;
+}
 
 // Returned immediately in place of the real response when a request's
 // `source` targets a split peripheral (relaying is inherently
@@ -250,6 +336,7 @@ message Response {
         GetFrameChunkResponse get_frame_chunk = 7;
         SetFrameStreamResponse set_frame_stream = 8;
         DeferredResponse deferred = 9;
+        SettingsState settings = 10;
     }
 }
 

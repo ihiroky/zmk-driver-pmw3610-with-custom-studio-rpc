@@ -84,6 +84,7 @@
  * <zmk/split/central.h> for its declaration, so callers must. */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 #include <zmk/split/central.h>
+#include <zmk/split/transport/central.h>
 #endif
 
 #include <cormoran/pmw3610/pmw3610.pb.h>
@@ -362,6 +363,20 @@ static int custom_subsystem_index(void) {
     return cached_index;
 }
 
+/* `source` is a connected peripheral, or PMW3610_SOURCE_ALL and there is at least one. */
+static bool peripheral_connected(uint32_t source) {
+    STRUCT_SECTION_FOREACH(zmk_split_transport_central, transport) {
+        uint8_t ids[MAX(ZMK_SPLIT_CENTRAL_PERIPHERAL_COUNT, 1)];
+        int count = transport->api->get_available_source_ids(ids);
+        for (int i = 0; i < count; i++) {
+            if (source == PMW3610_SOURCE_ALL || source == ids[i] + 1U) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static uint32_t next_relay_request_id = 1;
 
 /* Encodes `req` into a RelayRequest and raises it for CENTRAL_TO_PERIPHERAL
@@ -392,7 +407,17 @@ static uint32_t send_relay_request(const cormoran_pmw3610_Request *req) {
 
 void pmw3610_relay_dispatch_request(uint32_t source, const cormoran_pmw3610_Request *req,
                                     cormoran_pmw3610_Response *resp) {
-    ARG_UNUSED(source); /* Transport broadcasts to every peripheral -- see file doc comment. */
+    /* The transport would drop the request without an error. It also sends the request to every
+     * peripheral -- see file doc comment. */
+    if (source == PMW3610_SOURCE_ALL || !peripheral_connected(source)) {
+        cormoran_pmw3610_ErrorResponse err = {
+            .message = "The peripheral is not connected",
+            .code = cormoran_pmw3610_ErrorCode_ERROR_CODE_PERIPHERAL_UNAVAILABLE,
+        };
+        resp->which_response_type = cormoran_pmw3610_Response_error_tag;
+        resp->response_type.error = err;
+        return;
+    }
 
     uint32_t request_id = send_relay_request(req);
     if (request_id == 0) {
@@ -410,7 +435,7 @@ void pmw3610_relay_dispatch_request(uint32_t source, const cormoran_pmw3610_Requ
 }
 
 uint32_t pmw3610_relay_broadcast_request(const cormoran_pmw3610_Request *req) {
-    return send_relay_request(req);
+    return peripheral_connected(PMW3610_SOURCE_ALL) ? send_relay_request(req) : 0;
 }
 
 static K_MUTEX_DEFINE(peripheral_response_notification_lock);
@@ -670,13 +695,13 @@ static int pmw3610_split_relay_central_test_init(void) {
     req.which_request_type = cormoran_pmw3610_Request_get_info_tag;
     req.request_type.get_info.source = PMW3610_SOURCE_ALL;
 
-    uint32_t id1 = pmw3610_relay_broadcast_request(&req);
+    uint32_t id1 = send_relay_request(&req);
     if (id1 == 0) {
         LOG_ERR("Split relay central test: broadcast returned request_id 0");
         return -EINVAL;
     }
 
-    uint32_t id2 = pmw3610_relay_broadcast_request(&req);
+    uint32_t id2 = send_relay_request(&req);
     if (id2 == 0 || id2 == id1) {
         LOG_ERR("Split relay central test: broadcast request_ids did not increment (%u, %u)", id1,
                 id2);

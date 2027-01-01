@@ -261,6 +261,58 @@ class PMW3610UsbWiredSplitRelayTest(unittest.TestCase):
             info = self._peripheral_infos()[0]
             self.assertEqual(info.runtime_config.force_awake, enabled)
 
+    def test_04_settings_requests_are_relayed(self):
+        """The peripheral answers with its settings and with error codes. It has
+        no settings storage here, so Apply fails and has to restore the values."""
+        request = self.pmw3610_pb2.Request()
+        # test_03 left unsaved changes.
+        request.discard.source = 1
+        before = self._relayed(request).settings
+        self.assertEqual(before.values, before.defaults)
+        self.assertFalse(before.unsaved)
+
+        request = self.pmw3610_pb2.Request()
+        request.apply.source = 1
+        request.apply.expected_revision = before.revision ^ 1
+        request.apply.values.cpi = 1200
+        error = self._relayed(request).error
+        self.assertEqual(error.code, self.pmw3610_pb2.ERROR_CODE_CONFLICT)
+
+        request.apply.expected_revision = before.revision
+        error = self._relayed(request).error
+        self.assertEqual(error.code, self.pmw3610_pb2.ERROR_CODE_STORAGE_FAILED)
+
+        request = self.pmw3610_pb2.Request()
+        request.get_settings.source = 1
+        self.assertEqual(self._relayed(request).settings, before)
+
+    def _relayed(self, request):
+        """Send a request to the peripheral and return its pmw3610 Response."""
+        self._call(PMW3610_SUBSYSTEM, request)
+        request_id = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            frame = self.rpc.read_frame(timeout=1.0)
+            self._drain_peripheral()
+            if frame is None:
+                continue
+            resp = self.studio_pb2.Response()
+            resp.ParseFromString(frame)
+            if resp.WhichOneof("type") == "request_response":
+                answer = self.pmw3610_pb2.Response()
+                answer.ParseFromString(resp.request_response.custom.call.payload)
+                if answer.WhichOneof("response_type") == "deferred":
+                    request_id = answer.deferred.request_id
+                continue
+            custom = resp.notification.custom.custom_notification
+            if custom.subsystem_index != self._subsystem_index(PMW3610_SUBSYSTEM):
+                continue
+            note = self.pmw3610_pb2.Notification()
+            note.ParseFromString(custom.payload)
+            if request_id and note.peripheral_response.request_id == request_id:
+                return note.peripheral_response.response
+        self.fail(f"no relayed answer (peripheral console tail:\n{self.p_buf[-800:]})")
+
     def _performance_register(self) -> int:
         call = "sysbus.spi0.trackball ReadRegister 0x11"
         out = self.session.mon.execute(f'mach set "peripheral"; {call}')
