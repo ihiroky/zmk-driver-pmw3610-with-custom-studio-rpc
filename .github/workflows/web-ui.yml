@@ -57,7 +57,8 @@ jobs:
 
   release:
     needs: build
-    if: ${{ github.event_name == 'push' }}
+    # Forks have no GitHub Pages set up.
+    if: ${{ github.event_name == 'push' && github.repository_owner == 'cormoran' }}
     permissions:
       pages: write
       id-token: write
@@ -73,7 +74,8 @@ jobs:
 
   preview:
     needs: build
-    if: ${{ github.event_name == 'pull_request' }}
+    # Forks have no Cloudflare credentials set up.
+    if: ${{ github.event_name == 'pull_request' && github.repository_owner == 'cormoran' }}
     permissions:
       contents: read
       pull-requests: write
